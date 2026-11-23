@@ -88,7 +88,6 @@ retrieval fails, because raw color would not align with rectified XYZ.
 | ORB-SLAM3 | — | Build at `/home/daniel/ORB_SLAM3` |
 | Retinify | — | GPU stereo depth library (`libretinify.so`) |
 | OpenCV | 4.x | With CUDA support recommended |
-| libjpeg | — | `libjpeg-dev` on Ubuntu |
 | CUDA Toolkit | 12.x | For Retinify pinned memory and GPU operations |
 | Eigen3 | 3.4+ | |
 | Sophus | — | From ORB-SLAM3 third-party |
@@ -321,32 +320,45 @@ ros2 service call /Passive/slam/reset std_srvs/srv/Trigger
 
 ### Simulated stereo cameras
 
-With the simulator and ROS bridge running, launch the Jazzy image pipeline:
+You can connect the simulator's raw images and each camera's `camera_info`
+topic to `image_proc` and `stereo_image_proc` components for image conversion,
+rectification, disparity, and color point-cloud projection.
 
-```bash
-ros2 launch passive_stereo_capture stereo_image_proc_ipc.launch.py
-ros2 topic hz /Passive/stereo/points2
-```
-
-From a source checkout, you can run
-`ros2 launch ./launch/stereo_image_proc_ipc.launch.py` with the ROS environment
-sourced and `ros-jazzy-image-proc` and `ros-jazzy-stereo-image-proc` installed.
-
-The launch defaults to `/Passive/left/image_raw`, `/Passive/right/image_raw`
-and each camera's `camera_info` topic. Override the inputs with
-`left_image_raw:=...`, `right_image_raw:=...`, `left_camera_info:=...` and
-`right_camera_info:=...`. The container runs image conversion, rectification,
-disparity, and color point-cloud projection with intra-process communication
-enabled between components. Simulator inputs and subscribers outside the
-container use normal ROS transport.
-
-Each camera's image and CameraInfo must share a header timestamp. Use
-`approximate_sync:=true` if the left and right pairs have different timestamps.
+Each camera's image and CameraInfo must share a header timestamp. Set
+`approximate_sync` on the stereo components if the left and right pairs have
+different timestamps.
 CameraInfo must match the image dimensions and contain stereo calibration,
 including the right projection matrix's baseline term (`p[3] = -fx * baseline`).
 The point-cloud component starts processing when a subscriber connects to
-`/Passive/stereo/points2`. In RViz2, set the fixed frame to the cloud's
+its `points2` output. In RViz2, set the fixed frame to the cloud's
 `header.frame_id` or a frame with a TF connection to it.
+
+### Record raw stereo images and sonar
+
+Add these settings to `passive_stereo_node.ros__parameters` in your capture YAML:
+
+```yaml
+record_raw_enabled: true
+raw_image_output_dir: /data/recordings
+sonar_pointcloud: /sonar3d/pointcloud
+record_queue_capacity: 16
+```
+
+The capture node passes each stereo pair from Spinnaker to one background writer
+using the existing shared frame and pixel buffers. The writer subscribes to the
+sonar `PointCloud2` topic with best-effort QoS and queues its shared message pointer.
+For same-process sonar delivery, load the capture and sonar components into the
+same container and enable `use_intra_process_comms` on both.
+
+Each recording creates a `YYYYMMDD_HHMM` folder using the host's local time. The
+writer saves raw Bayer samples as single-channel lossless PNGs in `left/` and
+`right/`, with a matching filename for each stereo pair. Image filenames use
+the pair's host receipt timestamp. Sonar files in `sonar/` use the cloud's header
+timestamp and contain one row per point with the field names in a comment.
+Repeated folder names or file timestamps get numeric suffixes.
+
+Stereo pairs and sonar clouds enter the queue as separate records. When the
+queue fills, incoming records are dropped. An orderly shutdown drains the queue.
 
 ### Hardware capture
 
@@ -410,6 +422,7 @@ added, and that same bag with a remote GUI connected.
 | Service | Type | Description |
 |---|---|---|
 | `/Passive/slam/reset` | `std_srvs/Trigger` | Reset ORB-SLAM3 map and initial pose offset |
+| `/Passive/slam/toggle_mavlink_vision` | `std_srvs/Trigger` | Flip outgoing MAVLink vision and return the new state |
 | `/Passive/save_raw_images` | `std_srvs/srv/Trigger` | Save the next synchronized stereo pair and return its directory |
 
 To save one pair from the running node:
@@ -420,15 +433,15 @@ ros2 service call /Passive/save_raw_images std_srvs/srv/Trigger '{}'
 
 The node waits up to two seconds for a synchronized pair. Each request saves
 full-resolution, unrectified BGR8 images demosaiced from the raw Bayer frames
-before CLAHE and host color correction. The `.jpeg` files use quality 100 and
-4:4:4 sampling. Standard JPEG still applies lossy compression at this setting.
+before CLAHE and host color correction. PNG compression is set to 0.
 
-Set the `raw_image_output_dir` node parameter to choose the parent directory on
-the camera host. The default is `data` relative to the node's working directory.
-The service returns the absolute path of the new `YYYYMMDD_HHMM` directory, named
-using the camera host's local time. It contains `left/image.jpeg` and
-`right/image.jpeg`. If the name already exists, the service tries `_1`, `_2`,
-and so on, preserving earlier captures.
+At startup, the node creates a `YYYYMMDD_HHMM` snapshot directory using the
+camera host's local time. If the name already exists, it tries `_1`, `_2`, and
+so on. Set the `raw_image_output_dir` startup parameter to choose the parent
+directory. The default is `data` relative to the node's working directory.
+The first service call saves `left/L000.png` and `right/R000.png`. The next pair
+uses `L001.png` and `R001.png` in the same directory. The response returns the
+absolute path to that directory.
 
 ---
 
@@ -648,9 +661,13 @@ native-resolution left/right images concatenated horizontally at up to 30 FPS.
 OpenCV fits the view to the screen while preserving
 aspect ratio; the source and saved images retain every pixel. Press **F** to toggle
 fullscreen, **S** to save, or **Q/Esc** to exit. The separate controls window has a
-**Save image pair** button and trackbars that apply to both cameras:
+**Save image pair** button, an exposure input, and trackbars that apply to both cameras:
 
-- Exposure time in microseconds and gain in 0.1 dB steps.
+- Click the exposure field, type a time in microseconds (decimals are supported),
+  and press Enter to apply it to both cameras and select manual exposure.
+  Backspace edits the value and Esc cancels editing. Values must fit both
+  cameras' exposure limits.
+- Gain in 0.1 dB steps.
 - Exposure auto and gain auto: 0 = Off/manual, 1 = Once, 2 = Continuous.
 - White balance auto with the same three modes, plus manual red/blue ratios in
   0.01 steps. Manual values apply when the corresponding auto mode is Off.
@@ -966,8 +983,18 @@ interfaces, and bind port `0` selects an ephemeral source port. Only IPv4
 addresses and hostnames are supported. URL query options are not supported.
 For TCP use
 `tcp://127.0.0.1:5760`; for serial use `serial:///dev/ttyACM0:115200`.
-Only one process should own a serial port. `mavlink_enabled:=false` prevents
-this process from opening the bridge or starting its publishing worker.
+Only one process should own a serial port. `mavlink_enabled` sets the initial
+vision transmission state. To flip it at runtime, call:
+
+```bash
+ros2 service call /Passive/slam/toggle_mavlink_vision std_srvs/srv/Trigger '{}'
+```
+
+The service is available when SLAM and `slam_enu_publish` are enabled, and
+returns the new transmission state. The first enable opens the configured
+endpoint if the node started with both MAVLink features off. The endpoint
+stays open for EKF telemetry and subsequent toggles. After re-enabling vision,
+delta mode starts from a fresh baseline.
 
 For `ros2 run`, add these to `passive_stereo_node.ros__parameters` in your YAML:
 
@@ -1079,12 +1106,18 @@ the SLAM pose pauses and the last cloud stays visible. Cloud messages contain
 the active ORB map. The EKF supplies an initial placement for disconnected
 maps, with accuracy limited by its navigation estimate across the gap.
 
-`mavlink_enabled` independently enables outgoing SLAM vision; it defaults to
-false. Outgoing vision uses the SLAM estimate before EKF alignment. On the
+`mavlink_enabled` defaults to false and sets the initial transmission state.
+Outgoing vision uses the SLAM estimate before EKF alignment. On the
 first trial, compare the ROS pose and cloud through a tracking outage and
 reinitialization while moving and turning. If the EKF changes its local
 reference during a run (for example, on an autopilot reboot), restart the
 node to establish a common frame for the new run.
+
+When a DVL supplies ArduSub's ExternalNav position, keep the DVL as the sole
+position writer and launch the stereo node with `mavlink_enabled:=false`
+and `slam_ekf_alignment:=true`. This lets SLAM use the EKF position to place
+its ROS maps. The runtime vision toggle lasts for one process run. Use the
+receive-only launch flags on every restart to keep SLAM vision off.
 
 `mavlink_worker_test` exercises real MAVLink 2 packets over localhost UDP:
 message IDs/source IDs, XY sign conversion, current-body delta translation and

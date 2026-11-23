@@ -1,0 +1,15 @@
+#pragma once
+
+#include "stereo_frame.hpp"
+
+#include <filesystem>
+
+#include <sensor_msgs/msg/point_cloud2.hpp>
+
+namespace passive_stereo_capture
+{
+
+void writeStereoPair(const std::filesystem::path & directory, const StereoFrame & frame);
+void writeSonarCloud(const std::filesystem::path & directory, const sensor_msgs::msg::PointCloud2 & cloud);
+
+}  // namespace passive_stereo_capture

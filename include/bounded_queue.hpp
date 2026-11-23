@@ -61,7 +61,10 @@ public:
 
     void shutdown()
     {
-        shutdown_.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shutdown_.store(true);
+        }
         cv_.notify_all();
     }
 

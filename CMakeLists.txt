@@ -31,7 +31,6 @@ find_package(tf2_geometry_msgs REQUIRED)
 # ---- OpenCV ---------------------------------------------------------------
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d
   OPTIONAL_COMPONENTS stereo cudaimgproc cudastereo cudaarithm)
-find_package(JPEG REQUIRED)
 if(OpenCV_cudaimgproc_FOUND AND OpenCV_cudastereo_FOUND AND OpenCV_cudaarithm_FOUND)
   add_compile_definitions(PASSIVE_HAVE_OPENCV_CUDA=1)
   message(STATUS "OpenCV CUDA color conversion, StereoSGM and reprojection enabled")
@@ -139,6 +138,8 @@ set(SOURCES
   src/disparity_worker.cpp
   src/preview_worker.cpp
   src/raw_snapshot.cpp
+  src/raw_sensor_recorder.cpp
+  src/raw_sensor_files.cpp
   src/passive_stereo_node.cpp
 )
 
@@ -181,7 +182,6 @@ target_link_libraries(passive_stereo_component
   CUDA::cudart
   ${GPIOD_LIBRARIES}
   ${OpenCV_LIBS}
-  JPEG::JPEG
   Eigen3::Eigen
 )
 

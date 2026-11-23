@@ -1,4 +1,5 @@
 #include "passive_stereo_node.hpp"
+#include "raw_sensor_recorder.hpp"
 #include "raw_snapshot.hpp"
 
 #include <chrono>
@@ -37,6 +38,7 @@ void PassiveStereoNode::stopPipeline()
     if (pwm_trigger_) pwm_trigger_->stop();
     if (gpio_trigger_) gpio_trigger_->stop();
     if (grabber_) grabber_->stop();
+    raw_recorder_.reset();
 
     // 2. Drain and stop preprocess thread
     preprocess_running_.store(false);
@@ -164,6 +166,9 @@ void PassiveStereoNode::declareParameters()
     declare_parameter("preview_fps",      10.0);
 
     declare_parameter("raw_image_output_dir", std::string("data"));
+    declare_parameter("record_raw_enabled", false);
+    declare_parameter("record_queue_capacity", 16);
+    declare_parameter("sonar_pointcloud", std::string("/sonar3d/pointcloud"));
     declare_parameter("namespace",        std::string("Passive"));
 }
 
@@ -381,6 +386,15 @@ void PassiveStereoNode::init()
     preprocess_running_.store(true);
     preprocess_thread_ = std::thread(&PassiveStereoNode::preprocessThread, this);
 
+    if (get_parameter("record_raw_enabled").as_bool()) {
+        const auto capacity = get_parameter("record_queue_capacity").as_int();
+        if (capacity <= 0)
+            throw std::invalid_argument("record_queue_capacity must be positive");
+        raw_recorder_ = std::make_unique<RawSensorRecorder>(*this,
+            get_parameter("raw_image_output_dir").as_string(), capacity,
+            get_parameter("sonar_pointcloud").as_string());
+    }
+
     // ── Spinnaker Grabber ──────────────────────────────────────────────────────
     CameraConfig cam_cfg;
     cam_cfg.serial_left            = get_parameter("cam_left_serial").as_string();
@@ -426,6 +440,10 @@ void PassiveStereoNode::init()
             chip.c_str(), line, fps);
     }
 
+    raw_snapshot_writer_ = std::make_unique<RawSnapshotWriter>(
+        get_parameter("raw_image_output_dir").as_string());
+    RCLCPP_INFO(get_logger(), "Raw snapshots will be saved to %s",
+        raw_snapshot_writer_->directory().c_str());
     save_raw_images_srv_ = create_service<std_srvs::srv::Trigger>(
         mk("save_raw_images"),
         std::bind(&PassiveStereoNode::onSaveRawImages, this,
@@ -503,6 +521,7 @@ void PassiveStereoNode::onStereoFrame(
     }
 
     // SLAM never waits for color conversion. Consumers do not modify this frame.
+    if (raw_recorder_) raw_recorder_->push(frame);
     if (slam_worker_) slam_worker_->push(frame);
     if (disp_worker_ || prev_worker_) preprocess_queue_.push(std::move(frame));
 }
@@ -624,7 +643,6 @@ void PassiveStereoNode::onSaveRawImages(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> /*req*/,
     std::shared_ptr<std_srvs::srv::Trigger::Response> res)
 {
-    const auto requested_at = std::chrono::system_clock::now();
     StereoFramePtr frame;
     {
         std::unique_lock lock(raw_snapshot_mutex_);
@@ -640,8 +658,8 @@ void PassiveStereoNode::onSaveRawImages(
     }
 
     try {
-        res->message = saveRawSnapshot(get_parameter("raw_image_output_dir").as_string(),
-            requested_at, frame->left_raw, frame->right_raw).string();
+        raw_snapshot_writer_->save(frame->left_raw, frame->right_raw);
+        res->message = raw_snapshot_writer_->directory().string();
         res->success = true;
     } catch (const std::exception & e) {
         res->success = false;

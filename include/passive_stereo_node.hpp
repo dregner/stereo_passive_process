@@ -30,6 +30,9 @@
 namespace passive_stereo_capture
 {
 
+class RawSensorRecorder;
+class RawSnapshotWriter;
+
 /// Top-level ROS 2 node for the passive stereo capture pipeline.
 class PassiveStereoNode : public rclcpp::Node
 {
@@ -63,6 +66,7 @@ private:
     std::unique_ptr<SlamWorker>        slam_worker_;
     std::unique_ptr<DisparityWorker>   disp_worker_;
     std::unique_ptr<PreviewWorker>     prev_worker_;
+    std::unique_ptr<RawSensorRecorder> raw_recorder_;
     std::unique_ptr<GpioTrigger>       gpio_trigger_;
     std::unique_ptr<PwmTrigger>        pwm_trigger_;
 
@@ -84,6 +88,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_srv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr toggle_mavlink_vision_srv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_raw_images_srv_;
+    std::unique_ptr<RawSnapshotWriter> raw_snapshot_writer_;
     std::mutex raw_snapshot_mutex_;
     std::condition_variable raw_snapshot_ready_;
     bool raw_snapshot_requested_{false};
