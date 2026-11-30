@@ -22,6 +22,8 @@ def generate_launch_description():
                                                   'config', 'stereo_calibration_bfs.yaml']),
             description='Path to the OpenCV stereo calibration YAML'),
 
+        DeclareLaunchArgument('raw_pixel_format', default_value='BayerRG12p', choices=['BayerRG12p', 'BayerRG8']),
+        DeclareLaunchArgument('acquisition_mode', default_value='legacy', choices=['legacy', 'raw_bayer']),
         DeclareLaunchArgument('slam', default_value='false', description='Enable SLAM'),
         DeclareLaunchArgument('description', default_value='true', description='Enable Robot Description'),
         DeclareLaunchArgument('disparity', default_value='false', description='Enable Disparity'),
@@ -40,6 +42,8 @@ def generate_launch_description():
                 LaunchConfiguration('params_file'),
                 {
                     # 'calibration_file': LaunchConfiguration('calibration_file'),
+                    'raw_pixel_format': LaunchConfiguration('raw_pixel_format'),
+                    'acquisition_mode': LaunchConfiguration('acquisition_mode'),
                     'slam_enabled': LaunchConfiguration('slam'),
                     'disparity_enabled': LaunchConfiguration('disparity'),
                     'mavlink_enabled': LaunchConfiguration('mavlink_enabled'),

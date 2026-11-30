@@ -23,6 +23,7 @@ find_package(Threads REQUIRED)
 find_package(sensor_msgs    REQUIRED)
 find_package(geometry_msgs  REQUIRED)
 find_package(nav_msgs       REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(std_srvs       REQUIRED)
 find_package(tf2            REQUIRED)
 find_package(tf2_ros        REQUIRED)
@@ -168,6 +169,7 @@ ament_target_dependencies(passive_stereo_component
   geometry_msgs
   nav_msgs
   std_srvs
+  std_msgs
   tf2
   tf2_ros
   tf2_geometry_msgs
@@ -234,5 +236,20 @@ install(DIRECTORY launch  DESTINATION share/${PROJECT_NAME})
 #   target_include_directories(pwm_trigger_test PRIVATE include)
 #   add_test(NAME pwm_trigger_test COMMAND pwm_trigger_test)
 # endif()
+
+option(PASSIVE_BAYER_VALIDATION "Build offline Bayer comparison and recording tests" OFF)
+if(PASSIVE_BAYER_VALIDATION)
+  enable_testing()
+  add_executable(compare_debayer tools/compare_debayer.cpp)
+  target_include_directories(compare_debayer SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(compare_debayer Spinnaker::Spinnaker ${OpenCV_LIBS})
+  add_test(NAME debayer_cfa COMMAND compare_debayer)
+  add_executable(raw_bayer_test validation/raw_bayer_test.cpp src/raw_sensor_files.cpp src/raw_snapshot.cpp)
+  target_include_directories(raw_bayer_test PRIVATE include src)
+  target_include_directories(raw_bayer_test SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+  ament_target_dependencies(raw_bayer_test rclcpp sensor_msgs)
+  target_link_libraries(raw_bayer_test ${OpenCV_LIBS})
+  add_test(NAME raw_bayer_roundtrip COMMAND raw_bayer_test)
+endif()
 
 ament_package()

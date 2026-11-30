@@ -83,25 +83,76 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
 {
     if (frame.left_raw.empty() || frame.right_raw.empty() ||
         frame.left_raw.type() != CV_8UC1 || frame.right_raw.type() != CV_8UC1)
-        throw std::invalid_argument("Expected a raw BayerRG8 stereo pair");
+        throw std::invalid_argument("Expected raw Bayer byte rows");
 
-    const auto left = stampedPath(directory / "left", frame.stamp, ".png");
+    auto isPacked12 = [](const cv::Mat & image, const FrameMetadata & metadata) {
+        const auto format = metadata.find("pixel_format");
+        if (format == metadata.end() || format->second == "BayerRG8") return false;
+        if (format->second != "BayerRG12p") throw std::invalid_argument("Unsupported raw Bayer format");
+        const auto width = std::stoull(metadata.at("width"));
+        const auto height = std::stoull(metadata.at("height"));
+        if (width == 0 || width % 2 || width * 3 / 2 != static_cast<size_t>(image.cols) ||
+            height != static_cast<size_t>(image.rows))
+            throw std::invalid_argument("Packed BayerRG12p geometry mismatch");
+        return true;
+    };
+    const bool packed12 = isPacked12(frame.left_raw, frame.left_metadata);
+    if (isPacked12(frame.right_raw, frame.right_metadata) != packed12)
+        throw std::invalid_argument("Stereo raw formats must match");
+
+    const auto left = stampedPath(directory / "left", frame.stamp, packed12 ? ".bayer12p" : ".png");
     const auto right = directory / "right" / left.filename();
     const auto left_temp = temporaryPath(left);
     const auto right_temp = temporaryPath(right);
+    auto left_json = left; left_json.replace_extension(".json");
+    auto right_json = right; right_json.replace_extension(".json");
+    const auto left_json_temp = temporaryPath(left_json);
+    const auto right_json_temp = temporaryPath(right_json);
+    auto writeMetadata = [packed12](const fs::path & path, FrameMetadata metadata, const cv::Mat & image) {
+        metadata["saved_encoding"] = packed12 ? "PFNC_BayerRG12p_binary" : "PNG_mono8_BayerRG8";
+        metadata["saved_processing"] = "none";
+        metadata["saved_stride_bytes"] = std::to_string(image.cols);
+        metadata["saved_size_bytes"] = std::to_string(image.total());
+        std::ofstream output;
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(path);
+        output << metadataJson(metadata) << '\n';
+        output.close();
+    };
+    auto writeImage = [packed12](const fs::path & path, const cv::Mat & image) {
+        if (!packed12) { writePng(path, image); return; }
+        std::ofstream output;
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(path, std::ios::binary);
+        // Preserve original packed pixel bytes, removing only transport row padding.
+        for (int row = 0; row < image.rows; ++row)
+            output.write(reinterpret_cast<const char *>(image.ptr(row)), image.cols);
+        output.close();
+    };
     bool left_committed = false;
+    bool right_committed = false;
+    bool left_json_committed = false;
     try {
-        writePng(left_temp, frame.left_raw);
-        writePng(right_temp, frame.right_raw);
+        writeImage(left_temp, frame.left_raw);
+        writeImage(right_temp, frame.right_raw);
+        writeMetadata(left_json_temp, frame.left_metadata, frame.left_raw);
+        writeMetadata(right_json_temp, frame.right_metadata, frame.right_raw);
         fs::rename(left_temp, left);
         left_committed = true;
         fs::rename(right_temp, right);
+        right_committed = true;
+        fs::rename(left_json_temp, left_json);
+        left_json_committed = true;
+        fs::rename(right_json_temp, right_json);
     } catch (...) {
         std::error_code ignored;
         fs::remove(left_temp, ignored);
         fs::remove(right_temp, ignored);
-        if (left_committed)
-            fs::remove(left, ignored);
+        fs::remove(left_json_temp, ignored);
+        fs::remove(right_json_temp, ignored);
+        if (left_committed) fs::remove(left, ignored);
+        if (right_committed) fs::remove(right, ignored);
+        if (left_json_committed) fs::remove(left_json, ignored);
         throw;
     }
 }

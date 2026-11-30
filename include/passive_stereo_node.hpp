@@ -9,6 +9,8 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -70,6 +72,9 @@ private:
     std::unique_ptr<GpioTrigger>       gpio_trigger_;
     std::unique_ptr<PwmTrigger>        pwm_trigger_;
 
+    bool raw_bayer_mode_{false};
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr raw_left_pub_, raw_right_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr metadata_left_pub_, metadata_right_pub_;
     bool color_correction_enabled_{false};
     cv::Matx33f color_ccm_left_{cv::Matx33f::eye()};
     cv::Matx33f color_ccm_right_{cv::Matx33f::eye()};
@@ -82,6 +87,8 @@ private:
     std::thread           preprocess_thread_;
     std::atomic<bool>     preprocess_running_{false};
 
+    std::chrono::steady_clock::time_point last_report_{std::chrono::steady_clock::now()};
+    uint64_t last_report_pairs_{0};
     rclcpp::TimerBase::SharedPtr report_timer_;
 
     // ── Services ───────────────────────────────────────────────────────────────

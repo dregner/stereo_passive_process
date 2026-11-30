@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_metadata.hpp"
 #include <memory>
 #include <cstdint>
 #include <chrono>
@@ -11,8 +12,9 @@ namespace passive_stereo_capture
 
 struct StereoFrame
 {
-    cv::Mat  left_raw;  ///< CV_8UC1 BayerRG8, unrectified
-    cv::Mat  right_raw; ///< CV_8UC1 BayerRG8, unrectified
+    FrameMetadata left_metadata, right_metadata;
+    cv::Mat  left_raw;  ///< CV_8UC1 byte rows: BayerRG8 pixels or packed BayerRG12p; see metadata
+    cv::Mat  right_raw; ///< CV_8UC1 byte rows: BayerRG8 pixels or packed BayerRG12p; see metadata
     cv::Mat left_rgb;
     cv::Mat right_rgb;
     

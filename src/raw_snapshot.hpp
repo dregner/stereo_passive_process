@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_metadata.hpp"
 #include <cstdint>
 #include <filesystem>
 
@@ -14,7 +15,8 @@ public:
     explicit RawSnapshotWriter(const std::filesystem::path & output_dir);
 
     const std::filesystem::path & directory() const { return directory_; }
-    void save(const cv::Mat & left_bayer, const cv::Mat & right_bayer);
+    void save(const cv::Mat & left_bayer, const cv::Mat & right_bayer,
+              const FrameMetadata & left_metadata = {}, const FrameMetadata & right_metadata = {});
 
 private:
     std::filesystem::path directory_;

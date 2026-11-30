@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <chrono>
 
+#include "frame_metadata.hpp"
 #include <Spinnaker.h>
 #include <SpinGenApi/SpinnakerGenApi.h>
 #include <opencv2/core.hpp>
@@ -20,6 +21,8 @@ namespace passive_stereo_capture
 
 /// Configuration for camera acquisition
 struct CameraConfig {
+    std::string acquisition_mode{"legacy"}; ///< legacy | raw_bayer
+    std::string raw_pixel_format{"BayerRG12p"}; ///< raw_bayer only: BayerRG12p | BayerRG8
     std::string serial_left;
     std::string serial_right;
     double      frame_rate{30.0};
@@ -34,17 +37,18 @@ struct CameraConfig {
     int         trigger_delay_us{29};       ///< microseconds
     int         binning{1};                 ///< 1 = full resolution
     int         acquire_timeout_ms{2000};
-    double      sync_tolerance_ms{0.0};     ///< max host-arrival difference for a pair (0 = half frame period)
+    double      sync_tolerance_ms{0.0};     ///< max host-arrival difference for a pair (0 = 75% frame period)
     int         max_consecutive_errors{10}; ///< consecutive grab errors before shutdown
 };
 
-/// A raw frame straight from the sensor — BayerRG8, no conversion.
+/// A raw frame straight from the sensor — BayerRG8 or packed BayerRG12p, no conversion.
 /// Downstream workers choose their own conversion (Gray for SLAM, RGB for Retinify/Preview).
 struct RawFrame {
-    cv::Mat    image;           ///< CV_8UC1, BayerRG8 pattern (unconverted sensor data)
+    cv::Mat    image;           ///< CV_8UC1 byte rows; 12p cols = width*3/2, geometry in metadata
     uint64_t   frame_id{0};
     uint64_t   timestamp_ns{0}; ///< Spinnaker chunk timestamp (camera clock) in nanoseconds
     std::chrono::steady_clock::time_point received_at;
+    FrameMetadata metadata;
     uint64_t   host_ns{0};      ///< Host system_clock time at frame arrival (ns since epoch)
 };
 
@@ -61,7 +65,7 @@ struct GrabberStats {
 };
 
 /// Acquires synchronized stereo frames from two BFS Spinnaker cameras.
-/// Delivers raw BayerRG8 frames — all pixel format conversion is deferred to consumers.
+/// Delivers raw BayerRG8 or packed BayerRG12p frames — all pixel format conversion is deferred to consumers.
 ///
 /// Pairing is done on host arrival time (nearest neighbour within sync_tolerance_ms).
 /// This works for both modes:
@@ -100,6 +104,7 @@ private:
     void grabThread(Spinnaker::CameraPtr cam, bool is_left);
     void syncThread();
 
+    FrameMetadata left_settings_, right_settings_;
     CameraConfig   cfg_;
     StereoCallback callback_;
 
@@ -118,7 +123,6 @@ private:
     std::thread sync_thread_;
 
     std::atomic<bool> running_{false};
-    bool              started_{false};   ///< threads launched (join needed even if running_ dropped)
     double            sync_tol_ms_{16.0};
 
     std::atomic<uint64_t> n_left_{0}, n_right_{0}, n_pairs_{0}, n_dropped_{0}, n_incomplete_{0};

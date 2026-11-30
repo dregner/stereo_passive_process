@@ -6,6 +6,8 @@ Designed to run on a **Jetson Orin Nano Super (JetPack 6.2, aarch64)** with came
 
 ---
 
+Veja [o caminho Bayer bruto, metadados, buffers CUDA e comparação de debayer](docs/raw_bayer.md). Use `acquisition_mode=legacy` (padrão) ou `raw_bayer` (2448×2048, BayerRG12p/ADC12 por padrão, sem processamento de cor; gravação `.bayer12p` + JSON).
+
 ## Architecture
 
 ```

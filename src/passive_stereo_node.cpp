@@ -1,6 +1,8 @@
 #include "passive_stereo_node.hpp"
 #include "raw_sensor_recorder.hpp"
 #include "raw_snapshot.hpp"
+#include "raw_sensor_files.hpp"
+#include <cstring>
 
 #include <chrono>
 #include <cmath>
@@ -55,6 +57,8 @@ void PassiveStereoNode::stopPipeline()
 void PassiveStereoNode::declareParameters()
 {
     // Camera
+    declare_parameter("acquisition_mode", std::string("legacy"));
+    declare_parameter("raw_pixel_format", std::string("BayerRG12p"));
     declare_parameter("cam_left_serial",    "23267852");
     declare_parameter("cam_right_serial",   "23267854");
     declare_parameter("frame_rate",         30.0);
@@ -174,6 +178,12 @@ void PassiveStereoNode::declareParameters()
 
 void PassiveStereoNode::init()
 {
+    const auto acquisition_mode = get_parameter("acquisition_mode").as_string();
+    if (acquisition_mode != "legacy" && acquisition_mode != "raw_bayer")
+        throw std::invalid_argument("acquisition_mode must be legacy or raw_bayer");
+    raw_bayer_mode_ = acquisition_mode == "raw_bayer";
+    if (raw_bayer_mode_ && get_parameter("color_correction_enabled").as_bool())
+        throw std::invalid_argument("raw_bayer requires color_correction_enabled=false");
     color_correction_enabled_ = get_parameter("color_correction_enabled").as_bool();
     if (color_correction_enabled_) {
         const auto backend = get_parameter("color_correction_backend").as_string();
@@ -197,10 +207,10 @@ void PassiveStereoNode::init()
             get_parameter("pwm_duty_cycle_percent").as_double());
     }
     const auto color_backend = get_parameter("color_conversion_backend").as_string();
-    if (color_backend != "cpu" && color_backend != "cuda")
+    if (!raw_bayer_mode_ && color_backend != "cpu" && color_backend != "cuda")
         throw std::invalid_argument("color_conversion_backend must be cpu or cuda");
 #ifndef PASSIVE_HAVE_OPENCV_CUDA
-    if (color_backend == "cuda" || get_parameter("opencv_reproject_on_gpu").as_bool())
+    if (!raw_bayer_mode_ && (color_backend == "cuda" || get_parameter("opencv_reproject_on_gpu").as_bool()))
         throw std::invalid_argument("CUDA processing requires an OpenCV build with CUDA modules");
 #endif
     const int cv_threads = get_parameter("opencv_threads").as_int();
@@ -215,19 +225,21 @@ void PassiveStereoNode::init()
     best_effort_qos.reliability(RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT);
 
     // ── Calibration ───────────────────────────────────────────────────────────
-    std::string calib_file = get_parameter("calibration_file").as_string();
-    if (calib_file.empty()) {
-        throw std::runtime_error("passive_stereo_node: 'calibration_file' parameter must be set!");
+    if (!raw_bayer_mode_) {
+        std::string calib_file = get_parameter("calibration_file").as_string();
+        if (calib_file.empty()) {
+            throw std::runtime_error("passive_stereo_node: 'calibration_file' parameter must be set!");
+        }
+        calib_ = std::make_unique<StereoCalib>();
+        calib_->load(calib_file);
+        RCLCPP_INFO(get_logger(), "Calibration loaded: %dx%d, baseline=%.4f m",
+            calib_->width(), calib_->height(), calib_->baseline());
     }
-    calib_ = std::make_unique<StereoCalib>();
-    calib_->load(calib_file);
-    RCLCPP_INFO(get_logger(), "Calibration loaded: %dx%d, baseline=%.4f m",
-        calib_->width(), calib_->height(), calib_->baseline());
 
     // ── Feature flags ──────────────────────────────────────────────────────────
-    slam_enabled_    = get_parameter("slam_enabled").as_bool();
-    disp_enabled_    = get_parameter("disparity_enabled").as_bool();
-    prev_enabled_    = get_parameter("preview_enabled").as_bool();
+    slam_enabled_    = !raw_bayer_mode_ && get_parameter("slam_enabled").as_bool();
+    disp_enabled_    = !raw_bayer_mode_ && get_parameter("disparity_enabled").as_bool();
+    prev_enabled_    = !raw_bayer_mode_ && get_parameter("preview_enabled").as_bool();
     trigger_enabled_ = get_parameter("trigger_mode").as_bool();
 
     int clahe_tiles_val = get_parameter("clahe_tile_size").as_int();
@@ -236,6 +248,8 @@ void PassiveStereoNode::init()
 
     const bool send_vision = get_parameter("mavlink_enabled").as_bool();
     const bool align_to_ekf = get_parameter("slam_ekf_alignment").as_bool();
+    if (raw_bayer_mode_ && (send_vision || align_to_ekf))
+        throw std::invalid_argument("raw_bayer bypasses SLAM; disable mavlink_enabled/slam_ekf_alignment");
     if (send_vision || align_to_ekf) startMavlink(send_vision, align_to_ekf);
 
     // ── SLAM Worker ────────────────────────────────────────────────────────────
@@ -382,6 +396,14 @@ void PassiveStereoNode::init()
             prev_cfg.preview_width, prev_cfg.preview_height, prev_cfg.jpeg_quality, prev_cfg.max_fps);
     }
 
+    if (raw_bayer_mode_) {
+        RCLCPP_INFO(get_logger(), "raw_bayer: color/SLAM/depth/preview workers bypassed; publishing unconverted Bayer pairs");
+        raw_left_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("left/image_raw"), sensor_qos);
+        raw_right_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("right/image_raw"), sensor_qos);
+        metadata_left_pub_ = create_publisher<std_msgs::msg::String>(mk("left/raw_metadata"), sensor_qos);
+        metadata_right_pub_ = create_publisher<std_msgs::msg::String>(mk("right/raw_metadata"), sensor_qos);
+    }
+
     // ── Preprocess Thread ──────────────────────────────────────────────────────
     preprocess_running_.store(true);
     preprocess_thread_ = std::thread(&PassiveStereoNode::preprocessThread, this);
@@ -397,6 +419,8 @@ void PassiveStereoNode::init()
 
     // ── Spinnaker Grabber ──────────────────────────────────────────────────────
     CameraConfig cam_cfg;
+    cam_cfg.acquisition_mode = acquisition_mode;
+    cam_cfg.raw_pixel_format = get_parameter("raw_pixel_format").as_string();
     cam_cfg.serial_left            = get_parameter("cam_left_serial").as_string();
     cam_cfg.serial_right           = get_parameter("cam_right_serial").as_string();
     cam_cfg.frame_rate             = get_parameter("frame_rate").as_double();
@@ -470,10 +494,16 @@ void PassiveStereoNode::reportTimerCallback()
     }
     auto s = grabber_->stats();
 
+    const auto report_now = std::chrono::steady_clock::now();
+    const double report_seconds = std::chrono::duration<double>(report_now - last_report_).count();
+    const double pairs_hz = (s.pairs - last_report_pairs_) / report_seconds;
+    last_report_ = report_now;
+    last_report_pairs_ = s.pairs;
     std::stringstream ss;
     ss << "[Pipeline Status] Grabbed: L=" << s.left_frames << " R=" << s.right_frames
        << " | Pairs=" << s.pairs << " | Dropped=" << s.dropped_unmatched
-       << " | Incomplete=" << s.incomplete;
+       << " | Incomplete=" << s.incomplete
+       << " | PairsHz=" << pairs_hz;
 
     if (disp_worker_) {
         ss << " | DispFrames=" << disp_worker_->processedFrames()
@@ -494,7 +524,7 @@ void PassiveStereoNode::reportTimerCallback()
            << " receipt_age_ms=" << slam_worker_->receiptAgeMs();
     }
 
-    ss << " | ColorDropped=" << preprocess_queue_.dropped();
+    ss << (raw_bayer_mode_ ? " | RawOutputDropped=" : " | ColorDropped=") << preprocess_queue_.dropped();
     RCLCPP_INFO(get_logger(), "%s", ss.str().c_str());
 }
 
@@ -502,6 +532,13 @@ void PassiveStereoNode::onStereoFrame(
     const RawFrame & left_raw, const RawFrame & right_raw)
 {
     auto frame = std::make_shared<StereoFrame>();
+    frame->left_metadata = left_raw.metadata;
+    frame->right_metadata = right_raw.metadata;
+    const auto pair_key = std::to_string(left_raw.host_ns);
+    frame->left_metadata["pair_key"] = pair_key;
+    frame->right_metadata["pair_key"] = pair_key;
+    frame->left_metadata["pairing"] = frame->right_metadata["pairing"] =
+        trigger_enabled_ ? "hardware_frame_id_or_host_arrival" : "host_arrival_approximate";
     frame->left_raw = left_raw.image;
     frame->right_raw = right_raw.image;
     frame->received_at = std::min(left_raw.received_at, right_raw.received_at);
@@ -523,7 +560,7 @@ void PassiveStereoNode::onStereoFrame(
     // SLAM never waits for color conversion. Consumers do not modify this frame.
     if (raw_recorder_) raw_recorder_->push(frame);
     if (slam_worker_) slam_worker_->push(frame);
-    if (disp_worker_ || prev_worker_) preprocess_queue_.push(std::move(frame));
+    if (raw_bayer_mode_ || disp_worker_ || prev_worker_) preprocess_queue_.push(std::move(frame));
 }
 
 void PassiveStereoNode::preprocessThread()
@@ -548,6 +585,41 @@ void PassiveStereoNode::preprocessThread()
     while (preprocess_running_.load()) {
         StereoFramePtr raw_frame;
         if (!preprocess_queue_.pop(raw_frame)) continue;
+        if (raw_bayer_mode_) {
+            // DDS allocation/copy/send stays outside the acquisition and sync threads.
+            const auto publish = [&](const cv::Mat & image, const FrameMetadata & metadata,
+                const auto & image_pub, const auto & metadata_pub) {
+                if (image_pub->get_subscription_count() > 0) {
+                    auto message = std::make_unique<sensor_msgs::msg::Image>();
+                    message->header.stamp = raw_frame->stamp;
+                    message->header.frame_id = "camera_" + metadata.at("serial") + "_optical_frame";
+                    // Packed 12p has no standard sensor_msgs encoding. Keep an
+                    // explicit custom encoding; consumers must unpack before cv_bridge.
+                    message->encoding = metadata.at("pixel_format") == "BayerRG12p" ?
+                        "bayer_rggb12p" : "bayer_rggb8";
+                    message->height = image.rows;
+                    message->width = std::stoul(metadata.at("width"));
+                    message->step = image.cols;
+                    message->is_bigendian = false;
+                    message->data.resize(image.total());
+                    for (int row = 0; row < image.rows; ++row)
+                        std::memcpy(message->data.data() + row * message->step, image.ptr(row), image.cols);
+                    image_pub->publish(std::move(message));
+                }
+                if (metadata_pub->get_subscription_count() > 0) {
+                    std_msgs::msg::String message;
+                    message.data = metadataJson(metadata);
+                    metadata_pub->publish(message);
+                }
+            };
+            try {
+                publish(raw_frame->left_raw, raw_frame->left_metadata, raw_left_pub_, metadata_left_pub_);
+                publish(raw_frame->right_raw, raw_frame->right_metadata, raw_right_pub_, metadata_right_pub_);
+            } catch (const std::exception & e) {
+                RCLCPP_WARN(get_logger(), "Raw publish failed: %s", e.what());
+            }
+            continue;
+        }
         // Separate frame metadata prevents races with the already running SLAM worker.
         auto color_frame = std::make_shared<StereoFrame>(*raw_frame);
         if (use_cuda) {
@@ -658,7 +730,9 @@ void PassiveStereoNode::onSaveRawImages(
     }
 
     try {
-        raw_snapshot_writer_->save(frame->left_raw, frame->right_raw);
+        if (raw_bayer_mode_) writeStereoPair(raw_snapshot_writer_->directory(), *frame);
+        else raw_snapshot_writer_->save(frame->left_raw, frame->right_raw,
+                                        frame->left_metadata, frame->right_metadata);
         res->message = raw_snapshot_writer_->directory().string();
         res->success = true;
     } catch (const std::exception & e) {
