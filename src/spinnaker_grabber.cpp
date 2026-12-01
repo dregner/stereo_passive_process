@@ -409,7 +409,30 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
               << ", FPS target=" << cfg_.frame_rate
               << ", Exp=" << exp_us << " us\n";
 }
+void SpinnakerGrabber::configurePTP(Spinnaker::CameraPtr cam)
+{
+    INodeMap& nodeMap = cam->GetNodeMap();
 
+    CBooleanPtr enable = nodeMap.GetNode("GevIEEE1588");
+
+    if (!IsWritable(enable))
+        throw std::runtime_error("PTP not supported");
+
+    enable->SetValue(false);
+
+    CEnumerationPtr mode =
+        nodeMap.GetNode("GevIEEE1588Mode");
+
+    if (IsWritable(mode))
+    {
+        CEnumEntryPtr slave = mode->GetEntryByName("SlaveOnly");
+
+        if (IsReadable(slave))
+            mode->SetIntValue(slave->GetValue());
+    }
+
+    enable->SetValue(true);
+}
 void SpinnakerGrabber::start()
 {
     if (running_.load()) return;
@@ -417,6 +440,8 @@ void SpinnakerGrabber::start()
     try {
         if (!cam_left_->IsInitialized())  cam_left_->Init();
         if (!cam_right_->IsInitialized()) cam_right_->Init();
+        // configurePTP(cam_left_);
+        // configurePTP(cam_right_);
         configureCamera(cam_left_, true);
         configureCamera(cam_right_, false);
         // Arm BOTH cameras before starting the external trigger.

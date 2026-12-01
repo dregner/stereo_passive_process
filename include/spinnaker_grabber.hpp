@@ -103,6 +103,7 @@ private:
     void configureCamera(Spinnaker::CameraPtr cam, bool is_left);
     void grabThread(Spinnaker::CameraPtr cam, bool is_left);
     void syncThread();
+    void configurePTP(Spinnaker::CameraPtr cam);
 
     FrameMetadata left_settings_, right_settings_;
     CameraConfig   cfg_;
