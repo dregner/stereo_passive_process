@@ -23,7 +23,7 @@ def generate_launch_description():
             description='Path to the OpenCV stereo calibration YAML'),
 
         DeclareLaunchArgument('description', default_value='false', description='Enable robot description'),
-        DeclareLaunchArgument('raw_pixel_format', default_value='BayerRG12p', choices=['BayerRG12p', 'BayerRG8']),
+        DeclareLaunchArgument('raw_pixel_format', default_value='BayerRG12p', choices=['BayerRG8', 'BayerRG10p', 'BayerRG12p', 'BayerRG10Packed', 'BayerRG12Packed']),
         DeclareLaunchArgument('acquisition_mode', default_value='legacy', choices=['legacy', 'raw_bayer']),
         DeclareLaunchArgument('slam', default_value='false', description='Enable SLAM'),
         DeclareLaunchArgument('disparity', default_value='false', description='Enable Disparity'),

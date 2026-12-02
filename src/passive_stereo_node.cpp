@@ -12,6 +12,7 @@
 
 #include <opencv2/imgproc.hpp>
 #include "cuda_color_converter.hpp"
+#include "bayer_preview.hpp"
 #include "color_correction.hpp"
 #include "spinnaker_color_correction.hpp"
 #include <rclcpp_components/register_node_macro.hpp>
@@ -172,7 +173,7 @@ void PassiveStereoNode::declareParameters()
     declare_parameter("raw_image_output_dir", std::string("data"));
     declare_parameter("record_raw_enabled", false);
     declare_parameter("record_queue_capacity", 16);
-    declare_parameter("sonar_pointcloud", std::string("/sonar3d/pointcloud"));
+    declare_parameter("sonar_pointcloud", std::string("/wlsonar/pointcloud"));
     declare_parameter("namespace",        std::string("Passive"));
 }
 
@@ -239,7 +240,7 @@ void PassiveStereoNode::init()
     // ── Feature flags ──────────────────────────────────────────────────────────
     slam_enabled_    = !raw_bayer_mode_ && get_parameter("slam_enabled").as_bool();
     disp_enabled_    = !raw_bayer_mode_ && get_parameter("disparity_enabled").as_bool();
-    prev_enabled_    = !raw_bayer_mode_ && get_parameter("preview_enabled").as_bool();
+    prev_enabled_    = get_parameter("preview_enabled").as_bool();
     trigger_enabled_ = get_parameter("trigger_mode").as_bool();
 
     int clahe_tiles_val = get_parameter("clahe_tile_size").as_int();
@@ -397,7 +398,7 @@ void PassiveStereoNode::init()
     }
 
     if (raw_bayer_mode_) {
-        RCLCPP_INFO(get_logger(), "raw_bayer: color/SLAM/depth/preview workers bypassed; publishing unconverted Bayer pairs");
+        RCLCPP_INFO(get_logger(), "raw_bayer: raw bytes preserved; SLAM/depth bypassed; preview controlled by preview_enabled");
         raw_left_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("left/image_raw"), sensor_qos);
         raw_right_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("right/image_raw"), sensor_qos);
         metadata_left_pub_ = create_publisher<std_msgs::msg::String>(mk("left/raw_metadata"), sensor_qos);
@@ -408,7 +409,10 @@ void PassiveStereoNode::init()
     preprocess_running_.store(true);
     preprocess_thread_ = std::thread(&PassiveStereoNode::preprocessThread, this);
 
-    if (get_parameter("record_raw_enabled").as_bool()) {
+    // Raw acquisition persists only explicit service snapshots, never a stream.
+    if (raw_bayer_mode_ && get_parameter("record_raw_enabled").as_bool())
+        RCLCPP_WARN(get_logger(), "raw_bayer saves only through save_raw_images; record_raw_enabled ignored");
+    if (!raw_bayer_mode_ && get_parameter("record_raw_enabled").as_bool()) {
         const auto capacity = get_parameter("record_queue_capacity").as_int();
         if (capacity <= 0)
             throw std::invalid_argument("record_queue_capacity must be positive");
@@ -468,6 +472,15 @@ void PassiveStereoNode::init()
         get_parameter("raw_image_output_dir").as_string());
     RCLCPP_INFO(get_logger(), "Raw snapshots will be saved to %s",
         raw_snapshot_writer_->directory().c_str());
+    const auto sonar_topic = get_parameter("sonar_pointcloud").as_string();
+    snapshot_sonar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+        sonar_topic, rclcpp::SensorDataQoS(),
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
+            std::lock_guard lock(raw_snapshot_mutex_);
+            snapshot_sonar_ = std::move(cloud);
+        });
+    RCLCPP_INFO(get_logger(), "Snapshot sonar subscription: %s",
+        snapshot_sonar_sub_->get_topic_name());
     save_raw_images_srv_ = create_service<std_srvs::srv::Trigger>(
         mk("save_raw_images"),
         std::bind(&PassiveStereoNode::onSaveRawImages, this,
@@ -501,7 +514,7 @@ void PassiveStereoNode::reportTimerCallback()
     last_report_pairs_ = s.pairs;
     std::stringstream ss;
     ss << "[Pipeline Status] Grabbed: L=" << s.left_frames << " R=" << s.right_frames
-       << " | Pairs=" << s.pairs << " | Dropped=" << s.dropped_unmatched
+       << " | Pairs=" << s.pairs << " | DroppedUnmatched=" << s.dropped_unmatched
        << " | Incomplete=" << s.incomplete
        << " | PairsHz=" << pairs_hz;
 
@@ -537,8 +550,10 @@ void PassiveStereoNode::onStereoFrame(
     const auto pair_key = std::to_string(left_raw.host_ns);
     frame->left_metadata["pair_key"] = pair_key;
     frame->right_metadata["pair_key"] = pair_key;
+    frame->left_metadata["pairing_tolerance_ms"] = frame->right_metadata["pairing_tolerance_ms"] =
+        std::to_string(grabber_->syncToleranceMs());
     frame->left_metadata["pairing"] = frame->right_metadata["pairing"] =
-        trigger_enabled_ ? "hardware_frame_id_or_host_arrival" : "host_arrival_approximate";
+        trigger_enabled_ ? "hardware_frame_id_or_steady_arrival" : "steady_arrival_approximate";
     frame->left_raw = left_raw.image;
     frame->right_raw = right_raw.image;
     frame->received_at = std::min(left_raw.received_at, right_raw.received_at);
@@ -568,6 +583,7 @@ void PassiveStereoNode::preprocessThread()
     // The stream and buffers belong only to the color worker. SLAM still receives
     // raw Bayer frames first and never waits for GPU color conversion.
     CudaColorConverter cuda_color;
+    Spinnaker::ImageProcessor preview_processor;
     const bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
     const bool sdk_ccm = color_correction_enabled_ &&
         get_parameter("color_correction_backend").as_string() == "spinnaker";
@@ -593,10 +609,9 @@ void PassiveStereoNode::preprocessThread()
                     auto message = std::make_unique<sensor_msgs::msg::Image>();
                     message->header.stamp = raw_frame->stamp;
                     message->header.frame_id = "camera_" + metadata.at("serial") + "_optical_frame";
-                    // Packed 12p has no standard sensor_msgs encoding. Keep an
-                    // explicit custom encoding; consumers must unpack before cv_bridge.
-                    message->encoding = metadata.at("pixel_format") == "BayerRG12p" ?
-                        "bayer_rggb12p" : "bayer_rggb8";
+                    // Packed Bayer needs a custom encoding. Consumers of image_raw
+                    // must unpack; standard viewers can subscribe to the JPEG preview.
+                    message->encoding = bayerFormat(metadata.at("pixel_format")).encoding;
                     message->height = image.rows;
                     message->width = std::stoul(metadata.at("width"));
                     message->step = image.cols;
@@ -618,11 +633,19 @@ void PassiveStereoNode::preprocessThread()
             } catch (const std::exception & e) {
                 RCLCPP_WARN(get_logger(), "Raw publish failed: %s", e.what());
             }
-            continue;
+            if (!prev_worker_ || !prev_worker_->hasSubscribers()) continue;
         }
         // Separate frame metadata prevents races with the already running SLAM worker.
         auto color_frame = std::make_shared<StereoFrame>(*raw_frame);
-        if (use_cuda) {
+        if (raw_bayer_mode_) {
+            try {
+                color_frame->left_rgb = bayerPreview(raw_frame->left_raw, raw_frame->left_metadata, preview_processor);
+                color_frame->right_rgb = bayerPreview(raw_frame->right_raw, raw_frame->right_metadata, preview_processor);
+            } catch (const std::exception & e) {
+                RCLCPP_ERROR(get_logger(), "Packed Bayer preview failed: %s", e.what());
+                continue;
+            }
+        } else if (use_cuda) {
             try { cuda_color.convertPair(raw_frame->left_raw, raw_frame->right_raw,
                 color_frame->left_rgb, color_frame->right_rgb); }
             catch (const std::exception & e) {
@@ -716,8 +739,10 @@ void PassiveStereoNode::onSaveRawImages(
     std::shared_ptr<std_srvs::srv::Trigger::Response> res)
 {
     StereoFramePtr frame;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr sonar;
     {
         std::unique_lock lock(raw_snapshot_mutex_);
+        raw_snapshot_.reset();
         raw_snapshot_requested_ = true;
         if (!raw_snapshot_ready_.wait_for(lock, std::chrono::seconds(2),
                 [this] { return static_cast<bool>(raw_snapshot_); })) {
@@ -727,13 +752,23 @@ void PassiveStereoNode::onSaveRawImages(
             return;
         }
         frame = std::move(raw_snapshot_);
+        sonar = snapshot_sonar_;
     }
 
     try {
         if (raw_bayer_mode_) writeStereoPair(raw_snapshot_writer_->directory(), *frame);
         else raw_snapshot_writer_->save(frame->left_raw, frame->right_raw,
                                         frame->left_metadata, frame->right_metadata);
-        res->message = raw_snapshot_writer_->directory().string();
+        const auto directory = raw_snapshot_writer_->directory();
+        if (!sonar) {
+            res->success = true;
+            res->message = "Stereo images saved to " + directory.string() +
+                "; sonar unavailable on " + snapshot_sonar_sub_->get_topic_name();
+            return;
+        }
+        std::filesystem::create_directories(directory / "sonar");
+        writeSonarCloud(directory / "sonar", *sonar);
+        res->message = directory.string();
         res->success = true;
     } catch (const std::exception & e) {
         res->success = false;

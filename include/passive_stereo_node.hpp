@@ -100,6 +100,8 @@ private:
     std::condition_variable raw_snapshot_ready_;
     bool raw_snapshot_requested_{false};
     StereoFramePtr raw_snapshot_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr snapshot_sonar_sub_;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr snapshot_sonar_;
 
     // ── Feature flags ──────────────────────────────────────────────────────────
     bool slam_enabled_{true};

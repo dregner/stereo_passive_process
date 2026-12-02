@@ -1,4 +1,6 @@
 #include "spinnaker_grabber.hpp"
+#include "bayer_preview.hpp"
+#include "stereo_pairing.hpp"
 
 #include <stdexcept>
 #include <algorithm>
@@ -148,9 +150,7 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
         throw std::invalid_argument("acquisition_mode must be legacy or raw_bayer");
     if (!std::isfinite(cfg_.frame_rate) || cfg_.frame_rate <= 0)
         throw std::invalid_argument("frame_rate must be positive and finite");
-    if (cfg_.acquisition_mode == "raw_bayer" && cfg_.raw_pixel_format != "BayerRG12p" &&
-        cfg_.raw_pixel_format != "BayerRG8")
-        throw std::invalid_argument("raw_pixel_format must be BayerRG12p or BayerRG8");
+    if (cfg_.acquisition_mode == "raw_bayer") bayerFormat(cfg_.raw_pixel_format);
     system_ = System::GetInstance();
     CameraList camList = system_->GetCameras();
     const unsigned int num_cams = camList.GetSize();
@@ -210,13 +210,12 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
 
     camList.Clear();
 
-    // Preserve the legacy 75% frame-period arrival tolerance.
-    if (cfg_.sync_tolerance_ms > 0.0) {
-        sync_tol_ms_ = cfg_.sync_tolerance_ms;
-    } else {
-        double frame_period_ms = (cfg_.frame_rate > 0.0) ? (1000.0 / cfg_.frame_rate) : 33.3;
-        sync_tol_ms_ = frame_period_ms * 0.75; // allow up to 75% frame period difference
-    }
+    sync_tol_ms_ = pairingToleranceMs(cfg_.frame_rate, cfg_.sync_tolerance_ms, cfg_.trigger_mode);
+    if (!cfg_.trigger_mode && cfg_.sync_tolerance_ms > 0 && sync_tol_ms_ > cfg_.sync_tolerance_ms)
+        RCLCPP_WARN(rclcpp::get_logger("SpinnakerGrabber"),
+            "Free-run arrival tolerance raised from %.3f to %.3f ms; this does not synchronize exposures",
+            cfg_.sync_tolerance_ms, sync_tol_ms_);
+
 }
 
 SpinnakerGrabber::~SpinnakerGrabber()
@@ -239,9 +238,22 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
 {
     auto & settings = is_left ? left_settings_ : right_settings_;
     const bool raw_mode = cfg_.acquisition_mode == "raw_bayer";
+    std::string transport = "unavailable";
+    CEnumerationPtr device_type = cam->GetTLDeviceNodeMap().GetNode("DeviceType");
+    if (IsAvailable(device_type) && IsReadable(device_type)) {
+        CEnumEntryPtr entry = device_type->GetCurrentEntry();
+        if (IsAvailable(entry) && IsReadable(entry)) transport = entry->GetSymbolic().c_str();
+    }
+    settings["DeviceType"] = transport;
+    if (isGigETransport(transport)) configurePTP(cam);
+    settings["PTP_configuration"] = isGigETransport(transport) ? readNode(cam,"GevIEEE1588") : "skipped_non_GigE";
+    if (isGigETransport(transport)) {
+        settings["GevIEEE1588Mode"] = readNode(cam,"GevIEEE1588Mode");
+        settings["GevIEEE1588Status"] = readNode(cam,"GevIEEE1588Status");
+    }
+    RCLCPP_INFO(rclcpp::get_logger("SpinnakerGrabber"), "Camera %s transport=%s, PTP=%s",
+        getCameraSerial(cam).c_str(), transport.c_str(), settings["PTP_configuration"].c_str());
     if (raw_mode) {
-        if (readNode(cam, "DeviceModelName").find("BFS-U3-50S4C") == std::string::npos)
-            throw std::runtime_error("raw_bayer profile requires BFS-U3-50S4C cameras");
         setEnum(cam, "AcquisitionMode", "Continuous");
         // Reset persisted geometry, including binning=1 (legacy only writes >1).
         setEnum(cam, "BinningSelector", "All");
@@ -262,8 +274,8 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     // ── Pixel format — keep as raw Bayer ─────────────────────────────────────
     const std::string pixel_format = raw_mode ? cfg_.raw_pixel_format : "BayerRG8";
     setEnum(cam, "PixelFormat", pixel_format);
-    if (raw_mode && pixel_format == "BayerRG12p") {
-        setEnum(cam, "AdcBitDepth", "Bit12");
+    if (raw_mode && bayerFormat(pixel_format).bits > 8) {
+        setEnum(cam, "AdcBitDepth", "Bit" + std::to_string(bayerFormat(pixel_format).bits));
     }
 
     // Host CCM is applied after demosaicing; avoid applying a second camera CCM.
@@ -321,11 +333,12 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
         for (const char * name : {"GammaEnable", "LUTEnable", "ColorTransformationEnable"})
             settings[std::string(name) + "BeforeIspBypass"] = readNode(cam, name);
         setBool(cam, "IspEnable", false);
-        if (pixel_format == "BayerRG12p") {
+        if (bayerFormat(pixel_format).bits > 8) {
             // Retry after bypass in case ISP dependencies gated this node earlier.
-            setEnum(cam, "AdcBitDepth", "Bit12");
-            if (readNode(cam, "AdcBitDepth") != "Bit12")
-                throw std::runtime_error("BayerRG12p requires verified 12-bit ADC (AdcBitDepth=Bit12)");
+            const auto adc = "Bit" + std::to_string(bayerFormat(pixel_format).bits);
+            setEnum(cam, "AdcBitDepth", adc);
+            if (readNode(cam, "AdcBitDepth") != adc)
+                throw std::runtime_error("Cannot verify requested ADC depth " + adc);
             setFloat(cam, "AcquisitionFrameRate", cfg_.frame_rate);
             setFloat(cam, "ExposureTime", exp_us);
         }
@@ -340,11 +353,14 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
         }
         if (readNode(cam, "AcquisitionMode") != "Continuous")
             throw std::runtime_error("Cannot verify continuous acquisition mode");
-        if (readNode(cam, "PixelFormat") != pixel_format ||
-            readNode(cam, "Width") != "2448" || readNode(cam, "Height") != "2048" ||
+        const auto width_max = readNode(cam, "WidthMax");
+        const auto height_max = readNode(cam, "HeightMax");
+        if (width_max == "unavailable" || height_max == "unavailable" ||
+            readNode(cam, "PixelFormat") != pixel_format ||
+            readNode(cam, "Width") != width_max || readNode(cam, "Height") != height_max ||
             readNode(cam, "OffsetX") != "0" || readNode(cam, "OffsetY") != "0" ||
             !nodeFalse(readNode(cam, "ReverseX")) || !nodeFalse(readNode(cam, "ReverseY")))
-            throw std::runtime_error("raw_bayer requires full 2448x2048 with requested pixel format, zero ROI offset, no mirrors");
+            throw std::runtime_error("raw_bayer requires full camera resolution with requested pixel format, zero ROI offset, no mirrors");
     }
 
     // ── Chunk data (FrameID + Timestamp) ──────────────────────────────────────
@@ -411,27 +427,22 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
 }
 void SpinnakerGrabber::configurePTP(Spinnaker::CameraPtr cam)
 {
-    INodeMap& nodeMap = cam->GetNodeMap();
-
-    CBooleanPtr enable = nodeMap.GetNode("GevIEEE1588");
-
-    if (!IsWritable(enable))
-        throw std::runtime_error("PTP not supported");
-
-    enable->SetValue(false);
-
-    CEnumerationPtr mode =
-        nodeMap.GetNode("GevIEEE1588Mode");
-
-    if (IsWritable(mode))
-    {
-        CEnumEntryPtr slave = mode->GetEntryByName("SlaveOnly");
-
-        if (IsReadable(slave))
-            mode->SetIntValue(slave->GetValue());
+    // This method is invoked only for TL DeviceType=GigEVision.
+    CBooleanPtr enable = cam->GetNodeMap().GetNode("GevIEEE1588");
+    if (!IsAvailable(enable) || !IsWritable(enable)) {
+        RCLCPP_WARN(rclcpp::get_logger("SpinnakerGrabber"),
+            "GigE camera %s: PTP enable unavailable/read-only; state=%s",
+            getCameraSerial(cam).c_str(), readNode(cam,"GevIEEE1588").c_str());
+        return;
     }
-
+    enable->SetValue(false);
+    setEnum(cam,"GevIEEE1588Mode","SlaveOnly");
     enable->SetValue(true);
+    if (!IsReadable(enable) || !enable->GetValue())
+        throw std::runtime_error("Cannot verify GigE PTP enable");
+    // SlaveOnly follows the new camera setup; lock requires a network PTP master.
+    // Enabling PTP alone does not synchronize exposures or change pairing policy.
+
 }
 void SpinnakerGrabber::start()
 {
@@ -440,8 +451,6 @@ void SpinnakerGrabber::start()
     try {
         if (!cam_left_->IsInitialized())  cam_left_->Init();
         if (!cam_right_->IsInitialized()) cam_right_->Init();
-        // configurePTP(cam_left_);
-        // configurePTP(cam_right_);
         configureCamera(cam_left_, true);
         configureCamera(cam_right_, false);
         // Arm BOTH cameras before starting the external trigger.
@@ -522,20 +531,21 @@ void SpinnakerGrabber::grabThread(CameraPtr cam, bool is_left)
             metadata["timestamp_clock"] = "camera_clock_unmapped";
             metadata["host_receipt_ns"] = std::to_string(now_ns);
             metadata["pixel_format"] = raw->GetPixelFormatName().c_str();
-            const bool packed12 = cfg_.acquisition_mode == "raw_bayer" && cfg_.raw_pixel_format == "BayerRG12p";
-            if (raw->GetPixelFormat() != (packed12 ? PixelFormat_BayerRG12p : PixelFormat_BayerRG8))
-                throw std::runtime_error("Unexpected Bayer payload; refusing to mislabel format/CFA");
-            if (packed12 && raw->GetWidth() % 2 != 0)
-                throw std::runtime_error("BayerRG12p requires even width in this capture path");
-            const auto row_bytes = packed12 ? raw->GetWidth() * 3 / 2 : raw->GetWidth();
-            metadata["cfa"] = "RGGB"; // PFNC BayerRG8: R G / G B at delivered origin.
+            const auto expected = cfg_.acquisition_mode == "raw_bayer" ? cfg_.raw_pixel_format : "BayerRG8";
+            if (raw->GetPixelFormat() != sdkBayerFormat(expected))
+                throw std::runtime_error("Unexpected Bayer payload format");
+            const auto format = bayerFormat(expected);
+            const auto row_bytes = format.rowBytes(raw->GetWidth());
+            metadata["cfa"] = "RGGB";
             metadata["width"] = std::to_string(raw->GetWidth());
             metadata["height"] = std::to_string(raw->GetHeight());
             metadata["sdk_stride_bytes"] = std::to_string(raw->GetStride());
-            metadata["valid_bits"] = packed12 ? "12" : "8";
-            metadata["storage_bits"] = packed12 ? "12_packed" : "8";
-            metadata["bit_alignment"] = packed12 ? "PFNC_12p_lsb_first_2_pixels_in_3_bytes" : "LSB=MSB_for_8_bit_unpacked";
-            metadata["packing"] = packed12 ? "PFNC_BayerRG12p_not_BayerRG12Packed" : "unpacked";
+            metadata["valid_bits"] = std::to_string(format.bits);
+            metadata["storage_bits"] = format.bits == 8 ? "8" : "packed_groups";
+            metadata["packing_group_pixels"] = std::to_string(format.group_pixels);
+            metadata["packing_group_bytes"] = std::to_string(format.group_bytes);
+            metadata["bit_alignment"] = format.bits == 8 ? "byte" : "format_defined_PFNC";
+            metadata["packing"] = format.name;
             metadata["row_bytes"] = std::to_string(row_bytes);
             metadata["ExposureTime_us"] = "unavailable";
             metadata["Gain_dB"] = "unavailable";
@@ -606,40 +616,10 @@ void SpinnakerGrabber::syncThread()
 
             if (!running_.load()) break;
 
-            while (!left_queue_.empty() && !right_queue_.empty()) {
-                const auto & l = left_queue_.front();
-                const auto & r = right_queue_.front();
-
-                // If hardware trigger with matching FrameIDs
-                if (cfg_.trigger_mode && l.frame_id == r.frame_id) {
-                    left_frame = std::move(left_queue_.front());
-                    right_frame = std::move(right_queue_.front());
-                    left_queue_.pop_front();
-                    right_queue_.pop_front();
-                    matched = true;
-                    break;
-                }
-
-                // Match by arrival host timestamp (ns)
-                int64_t dt_ns = static_cast<int64_t>(l.host_ns) - static_cast<int64_t>(r.host_ns);
-
-                if (std::abs(dt_ns) <= tol_ns) {
-                    left_frame = std::move(left_queue_.front());
-                    right_frame = std::move(right_queue_.front());
-                    left_queue_.pop_front();
-                    right_queue_.pop_front();
-                    matched = true;
-                    break;
-                } else if (dt_ns > tol_ns) {
-                    // Left arrived later than right -> Right is too old, discard right
-                    right_queue_.pop_front();
-                    n_dropped_++;
-                } else {
-                    // Right arrived later than left -> Left is too old, discard left
-                    left_queue_.pop_front();
-                    n_dropped_++;
-                }
-            }
+            uint64_t discarded = 0;
+            matched = popStereoPair(left_queue_, right_queue_, cfg_.trigger_mode,
+                                    tol_ns, left_frame, right_frame, discarded);
+            n_dropped_ += discarded;
         }
 
         if (matched) {

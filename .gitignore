@@ -9,4 +9,6 @@ stereo_pairs/
 /config/
 /validation/*
 !/validation/raw_bayer_test.cpp
+!/validation/stereo_pairing_test.cpp
+!/validation/packed_preview_test.cpp
 COLCON_IGNORE

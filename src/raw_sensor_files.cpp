@@ -1,4 +1,5 @@
 #include "raw_sensor_files.hpp"
+#include "bayer_format.hpp"
 
 #include <algorithm>
 #include <array>
@@ -85,22 +86,23 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
         frame.left_raw.type() != CV_8UC1 || frame.right_raw.type() != CV_8UC1)
         throw std::invalid_argument("Expected raw Bayer byte rows");
 
-    auto isPacked12 = [](const cv::Mat & image, const FrameMetadata & metadata) {
-        const auto format = metadata.find("pixel_format");
-        if (format == metadata.end() || format->second == "BayerRG8") return false;
-        if (format->second != "BayerRG12p") throw std::invalid_argument("Unsupported raw Bayer format");
-        const auto width = std::stoull(metadata.at("width"));
-        const auto height = std::stoull(metadata.at("height"));
-        if (width == 0 || width % 2 || width * 3 / 2 != static_cast<size_t>(image.cols) ||
-            height != static_cast<size_t>(image.rows))
-            throw std::invalid_argument("Packed BayerRG12p geometry mismatch");
-        return true;
+    const auto formatOf = [](const FrameMetadata & metadata) {
+        const auto found = metadata.find("pixel_format");
+        return bayerFormat(found == metadata.end() ? "BayerRG8" : found->second);
     };
-    const bool packed12 = isPacked12(frame.left_raw, frame.left_metadata);
-    if (isPacked12(frame.right_raw, frame.right_metadata) != packed12)
+    const auto format = formatOf(frame.left_metadata);
+    if (formatOf(frame.right_metadata).name != format.name)
         throw std::invalid_argument("Stereo raw formats must match");
-
-    const auto left = stampedPath(directory / "left", frame.stamp, packed12 ? ".bayer12p" : ".png");
+    if (format.bits > 8) {
+        for (const auto & side : {std::make_pair(&frame.left_raw,&frame.left_metadata),
+                                 std::make_pair(&frame.right_raw,&frame.right_metadata)}) {
+            if (format.rowBytes(std::stoull(side.second->at("width"))) != static_cast<size_t>(side.first->cols) ||
+                std::stoull(side.second->at("height")) != static_cast<size_t>(side.first->rows))
+                throw std::invalid_argument("Packed Bayer geometry mismatch");
+        }
+    }
+    const bool packed = format.bits > 8;
+    const auto left = stampedPath(directory / "left", frame.stamp, format.extension.c_str());
     const auto right = directory / "right" / left.filename();
     const auto left_temp = temporaryPath(left);
     const auto right_temp = temporaryPath(right);
@@ -108,8 +110,8 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
     auto right_json = right; right_json.replace_extension(".json");
     const auto left_json_temp = temporaryPath(left_json);
     const auto right_json_temp = temporaryPath(right_json);
-    auto writeMetadata = [packed12](const fs::path & path, FrameMetadata metadata, const cv::Mat & image) {
-        metadata["saved_encoding"] = packed12 ? "PFNC_BayerRG12p_binary" : "PNG_mono8_BayerRG8";
+    auto writeMetadata = [packed,format](const fs::path & path, FrameMetadata metadata, const cv::Mat & image) {
+        metadata["saved_encoding"] = packed ? "PFNC_" + format.name + "_binary" : "PNG_mono8_BayerRG8";
         metadata["saved_processing"] = "none";
         metadata["saved_stride_bytes"] = std::to_string(image.cols);
         metadata["saved_size_bytes"] = std::to_string(image.total());
@@ -119,8 +121,8 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
         output << metadataJson(metadata) << '\n';
         output.close();
     };
-    auto writeImage = [packed12](const fs::path & path, const cv::Mat & image) {
-        if (!packed12) { writePng(path, image); return; }
+    auto writeImage = [packed](const fs::path & path, const cv::Mat & image) {
+        if (!packed) { writePng(path, image); return; }
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary);

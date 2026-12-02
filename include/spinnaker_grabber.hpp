@@ -22,7 +22,7 @@ namespace passive_stereo_capture
 /// Configuration for camera acquisition
 struct CameraConfig {
     std::string acquisition_mode{"legacy"}; ///< legacy | raw_bayer
-    std::string raw_pixel_format{"BayerRG12p"}; ///< raw_bayer only: BayerRG12p | BayerRG8
+    std::string raw_pixel_format{"BayerRG12p"}; ///< raw_bayer only: BayerRG8, 10p/12p, 10Packed/12Packed
     std::string serial_left;
     std::string serial_right;
     double      frame_rate{30.0};
