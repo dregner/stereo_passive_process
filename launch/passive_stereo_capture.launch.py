@@ -23,6 +23,7 @@ def generate_launch_description():
             description='Path to the OpenCV stereo calibration YAML'),
 
         DeclareLaunchArgument('description', default_value='false', description='Enable robot description'),
+        DeclareLaunchArgument('color_conversion_backend', default_value='cuda', choices=['cuda', 'cpu']),
         DeclareLaunchArgument('raw_pixel_format', default_value='BayerRG12p', choices=['BayerRG8', 'BayerRG10p', 'BayerRG12p', 'BayerRG10Packed', 'BayerRG12Packed']),
         DeclareLaunchArgument('acquisition_mode', default_value='legacy', choices=['legacy', 'raw_bayer']),
         DeclareLaunchArgument('slam', default_value='false', description='Enable SLAM'),
@@ -41,6 +42,7 @@ def generate_launch_description():
                 LaunchConfiguration('params_file'),
                 {
                     # 'calibration_file': LaunchConfiguration('calibration_file'),
+                    'color_conversion_backend': LaunchConfiguration('color_conversion_backend'),
                     'raw_pixel_format': LaunchConfiguration('raw_pixel_format'),
                     'acquisition_mode': LaunchConfiguration('acquisition_mode'),
                     'slam_enabled': LaunchConfiguration('slam'),

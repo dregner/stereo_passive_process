@@ -14,6 +14,7 @@
 #include "gpu_image_processor.hpp"
 #include "bayer_preview.hpp"
 #include "color_correction.hpp"
+#include "camera_color_profile.hpp"
 #include "spinnaker_color_correction.hpp"
 #include <rclcpp_components/register_node_macro.hpp>
 namespace passive_stereo_capture
@@ -68,6 +69,8 @@ void PassiveStereoNode::declareParameters()
     declare_parameter("gain_auto",          false);
     declare_parameter("balance_white_auto", true);
     declare_parameter("color_correction_enabled", false);
+    declare_parameter("color_profile_left", std::string(""));
+    declare_parameter("color_profile_right", std::string(""));
     declare_parameter("color_correction_backend", std::string("spinnaker"));
     declare_parameter("color_ccm_left", std::vector<double>{1,0,0,0,1,0,0,0,1});
     declare_parameter("color_ccm_right", std::vector<double>{1,0,0,0,1,0,0,0,1});
@@ -171,12 +174,33 @@ void PassiveStereoNode::init()
         throw std::invalid_argument("acquisition_mode must be legacy or raw_bayer");
     raw_bayer_mode_ = acquisition_mode == "raw_bayer";
     color_correction_enabled_ = get_parameter("color_correction_enabled").as_bool();
+    const auto left_profile = get_parameter("color_profile_left").as_string();
+    const auto right_profile = get_parameter("color_profile_right").as_string();
+    const bool profiles = !left_profile.empty() || !right_profile.empty();
+    if (profiles) {
+        if (left_profile.empty() || right_profile.empty() || !raw_bayer_mode_)
+            throw std::invalid_argument("Color profiles require both files and acquisition_mode=raw_bayer");
+        color_correction_enabled_ = true;
+    }
     if (color_correction_enabled_) {
         const auto backend = get_parameter("color_correction_backend").as_string();
         if (backend != "spinnaker" && backend != "opencv")
             throw std::invalid_argument("color_correction_backend must be spinnaker or opencv");
         color_ccm_left_ = colorCorrectionMatrix(get_parameter("color_ccm_left").as_double_array());
         color_ccm_right_ = colorCorrectionMatrix(get_parameter("color_ccm_right").as_double_array());
+        if (profiles) {
+            auto effective = [&](const std::string &path, const char *side, const char *serial_param) {
+                const auto profile = loadCameraColorProfile(path);
+                if (profile.side != side || profile.serial != get_parameter(serial_param).as_string())
+                    throw std::invalid_argument("Color profile camera/serial mismatch: " + path +
+                        "; set " + serial_param + "=" + profile.serial);
+                // WB scales input RGB channels: effective CCM = CCM * diag(WB).
+                const auto matrix = profile.effectiveMatrix();
+                return colorCorrectionMatrix(std::vector<double>(matrix.begin(), matrix.end()));
+            };
+            color_ccm_left_ = effective(left_profile, "left", "cam_left_serial");
+            color_ccm_right_ = effective(right_profile, "right", "cam_right_serial");
+        }
         RCLCPP_INFO(get_logger(), "RGB color matrices enabled (CPU backend=%s; CUDA uses fused per-camera matrices)", backend.c_str());
     }
 
@@ -403,6 +427,8 @@ void PassiveStereoNode::init()
     cam_cfg.gain_db                = get_parameter("gain").as_double();
     cam_cfg.gain_auto              = get_parameter("gain_auto").as_bool();
     cam_cfg.host_color_correction  = color_correction_enabled_;
+    cam_cfg.color_profile_left = left_profile;
+    cam_cfg.color_profile_right = right_profile;
     cam_cfg.balance_white_auto     = get_parameter("balance_white_auto").as_bool();
     cam_cfg.trigger_mode           = trigger_enabled_;
     cam_cfg.trigger_source = get_parameter("trigger_source").as_string();
@@ -575,8 +601,8 @@ void PassiveStereoNode::preprocessThread()
             config.preview_height = get_parameter("preview_height").as_int();
         }
         if (sdk_ccm) {
-            left_settings = spinnakerCcmSettings(get_parameter("color_ccm_left").as_double_array());
-            right_settings = spinnakerCcmSettings(get_parameter("color_ccm_right").as_double_array());
+            left_settings = spinnakerCcmSettings(std::vector<double>(color_ccm_left_.val, color_ccm_left_.val + 9));
+            right_settings = spinnakerCcmSettings(std::vector<double>(color_ccm_right_.val, color_ccm_right_.val + 9));
         }
     } catch (const std::exception & e) {
         RCLCPP_ERROR(get_logger(), "Image processing initialization failed: %s", e.what());

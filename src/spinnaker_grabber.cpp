@@ -1,6 +1,10 @@
 #include "spinnaker_grabber.hpp"
 #include "bayer_preview.hpp"
 #include "stereo_pairing.hpp"
+#include "camera_color_profile.hpp"
+#include <iomanip>
+#include <sstream>
+#include <locale>
 
 #include <stdexcept>
 #include <algorithm>
@@ -151,6 +155,16 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
     if (!std::isfinite(cfg_.frame_rate) || cfg_.frame_rate <= 0)
         throw std::invalid_argument("frame_rate must be positive and finite");
     if (cfg_.acquisition_mode == "raw_bayer") bayerFormat(cfg_.raw_pixel_format);
+    if (!cfg_.color_profile_left.empty() || !cfg_.color_profile_right.empty()) {
+        if (cfg_.acquisition_mode != "raw_bayer" || !cfg_.host_color_correction ||
+            cfg_.color_profile_left.empty() || cfg_.color_profile_right.empty())
+            throw std::invalid_argument("Color profiles require raw_bayer, host correction and both files");
+        for (bool left : {true, false}) {
+            const auto p = loadCameraColorProfile(left ? cfg_.color_profile_left : cfg_.color_profile_right);
+            if (p.side != (left ? "left" : "right") || p.serial != (left ? cfg_.serial_left : cfg_.serial_right))
+                throw std::invalid_argument("Color profile side/serial mismatch: " + p.path);
+        }
+    }
     system_ = System::GetInstance();
     CameraList camList = system_->GetCameras();
     const unsigned int num_cams = camList.GetSize();
@@ -417,6 +431,25 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     settings["Gain_node_at_configuration_dB"] = readNode(cam, "Gain");
     settings["settings_source"] = "node_readback_before_acquisition";
     settings["white_balance_application"] = raw_mode ? "ISP_bypassed" : "camera_ISP_dependent";
+    const auto &profile_path = is_left ? cfg_.color_profile_left : cfg_.color_profile_right;
+    if (!profile_path.empty()) {
+        const auto profile = loadCameraColorProfile(profile_path);
+        if (profile.serial != getCameraSerial(cam))
+            throw std::runtime_error("Connected camera serial differs from color profile");
+        settings["derived_color_profile"] = profile.path;
+        settings["derived_color_order"] = "demosaic_linear_RGB;white_balance;CCM;RGB8;optional_CLAHE";
+        settings["derived_color_application"] = "host_only_raw_unchanged";
+        auto precise = [](double value) {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out << std::setprecision(17) << value;
+            return out.str();
+        };
+        for (int i = 0; i < 3; ++i)
+            settings[std::string("derived_white_balance_") + (i == 0 ? "red" : i == 1 ? "green" : "blue")] = precise(profile.white_balance[i]);
+        for (int i = 0; i < 9; ++i)
+            settings["derived_ccm_Gain" + std::to_string(i / 3) + std::to_string(i % 3)] = precise(profile.matrix[i]);
+    }
     std::cout << "[SpinnakerGrabber] effective settings " << metadataJson(settings) << "\n";
 
     std::cout << "[SpinnakerGrabber] Camera (" << (is_left ? "Left" : "Right")

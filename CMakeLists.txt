@@ -20,6 +20,7 @@ if(NOT MAVLINK_INCLUDE_DIR)
   message(FATAL_ERROR "MAVLink C headers missing: set MAVLINK_INCLUDE_DIR to c_library_v2")
 endif()
 find_package(Threads REQUIRED)
+find_package(yaml-cpp REQUIRED)
 find_package(sensor_msgs    REQUIRED)
 find_package(geometry_msgs  REQUIRED)
 find_package(nav_msgs       REQUIRED)
@@ -131,6 +132,7 @@ set(SOURCES
   src/stereo_calib.cpp
   src/gpio_trigger.cpp
   src/pwm_trigger.cpp
+  src/camera_color_profile.cpp
   src/spinnaker_grabber.cpp
   src/slam_worker.cpp
   src/mavlink_worker.cpp
@@ -182,6 +184,7 @@ find_package(CUDAToolkit REQUIRED)
 
 target_link_libraries(passive_stereo_component
   Spinnaker::Spinnaker
+  yaml-cpp
   ORB_SLAM3::ORB_SLAM3
   retinify::retinify
   CUDA::cudart
@@ -231,6 +234,10 @@ install(DIRECTORY launch  DESTINATION share/${PROJECT_NAME})
 option(PASSIVE_GPU_VALIDATION "Build preprocessing regression tests" OFF)
 if(PASSIVE_GPU_VALIDATION)
   enable_testing()
+  add_executable(camera_color_profile_test validation/camera_color_profile_test.cpp src/camera_color_profile.cpp)
+  target_include_directories(camera_color_profile_test PRIVATE include)
+  target_link_libraries(camera_color_profile_test yaml-cpp)
+  add_test(NAME camera_color_profiles COMMAND camera_color_profile_test ${CMAKE_CURRENT_SOURCE_DIR}/config/color)
   add_executable(gpu_preprocessing_test validation/gpu_preprocessing_test.cpp src/gpu_image_processor.cu)
   target_include_directories(gpu_preprocessing_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
   target_link_libraries(gpu_preprocessing_test CUDA::cudart ${OpenCV_LIBS})
