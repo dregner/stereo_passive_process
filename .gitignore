@@ -1,9 +1,14 @@
 /tests/
-/docs/
+/docs/*
+!/docs/raw_bayer.md
 /tools/*
 !/tools/orb_slam3_tracking_image.patch
+!/tools/compare_debayer.cpp
 /color_calib/
 stereo_pairs/
 /config/
-/validation/
+/validation/*
+!/validation/raw_bayer_test.cpp
+!/validation/stereo_pairing_test.cpp
+!/validation/packed_preview_test.cpp
 COLCON_IGNORE

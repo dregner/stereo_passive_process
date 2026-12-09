@@ -79,7 +79,71 @@ struct Session {
     }
 };
 static bool save_requested = false;
-void mouse(int event, int x, int y, int, void*) {
+struct ExposureInput {
+    double value{15000};
+    double minimum{0};
+    double maximum{1000000};
+    std::string text;
+    std::string error;
+    bool focused{false};
+    bool replace_on_type{false};
+    bool redraw{true};
+
+    void resetText() {
+        std::ostringstream formatted;
+        formatted << std::fixed << std::setprecision(2) << value;
+        text = formatted.str();
+    }
+
+    bool handleKey(int key) {
+        if (!focused || key == 255) return false;
+        redraw = true;
+        if (key == 27) {
+            focused = false;
+            error.clear();
+            resetText();
+        } else if (key == 10 || key == 13) {
+            try {
+                size_t used = 0;
+                const double requested = std::stod(text, &used);
+                if (used != text.size() || !std::isfinite(requested) ||
+                    requested < minimum || requested > maximum)
+                    throw std::invalid_argument("Exposure outside camera limits");
+                value = requested;
+                focused = false;
+                error.clear();
+                resetText();
+                cv::setTrackbarPos("Exposure auto", controls, 0);
+            } catch (const std::exception&) {
+                std::ostringstream message;
+                message << "Enter " << minimum << " to " << maximum << " us";
+                error = message.str();
+            }
+        } else if (key == 8 || key == 127) {
+            if (replace_on_type) text.clear();
+            else if (!text.empty()) text.pop_back();
+            replace_on_type = false;
+            error.clear();
+        } else if ((key >= '0' && key <= '9') || key == '.') {
+            if (replace_on_type) text.clear();
+            replace_on_type = false;
+            if (text.size() < 24 && (key != '.' || text.find('.') == std::string::npos))
+                text += static_cast<char>(key);
+            error.clear();
+        }
+        return true;
+    }
+};
+
+void mouse(int event, int x, int y, int, void* userdata) {
+    if (event != cv::EVENT_LBUTTONDOWN) return;
+    auto& exposure = *static_cast<ExposureInput*>(userdata);
+    if (x >= 180 && x <= 420 && y >= 80 && y <= 120) {
+        exposure.focused = true;
+        exposure.replace_on_type = true;
+        exposure.error.clear();
+        exposure.redraw = true;
+    }
     if (event == cv::EVENT_LBUTTONDOWN && x >= 10 && x <= 290 && y >= 15 && y <= 65)
         save_requested = true;
 }
@@ -138,7 +202,10 @@ int main(int argc, char** argv) {
             CEnumerationPtr buffer = c->GetTLStreamNodeMap().GetNode("StreamBufferHandlingMode");
             if (IsWritable(buffer)) { auto newest=buffer->GetEntryByName("NewestOnly"); if(IsReadable(newest)) buffer->SetIntValue(newest->GetValue()); }
         }
-        int exposure=std::lround(value<double>(config,"exposure_time",15000));
+        ExposureInput exposure;
+        exposure.value = value<double>(config,"exposure_time",15000);
+        if (!std::isfinite(exposure.value))
+            throw std::runtime_error("exposure_time must be finite");
         int gain=std::lround(value<double>(config,"gain",0)*10);
         int red=std::lround(value<double>(config,"balance_ratio_red",1.5)*100);
         int blue=std::lround(value<double>(config,"balance_ratio_blue",1.5)*100);
@@ -159,17 +226,24 @@ int main(int argc, char** argv) {
             cv::createTrackbar(name,controls,nullptr,max); cv::setTrackbarPos(name,controls,initial);
         };
         // Ranges shared by both cameras; actual float bounds are also checked on every write.
-        double exp_max=1000000, gain_max=100, wb_max=10;
+        double gain_max=100, wb_max=10;
         for(auto c:session.cameras) {
             CFloatPtr e=c->GetNodeMap().GetNode("ExposureTime"), g=c->GetNodeMap().GetNode("Gain");
-            exp_max=std::min(exp_max,e->GetMax()); gain_max=std::min(gain_max,g->GetMax());
+            exposure.minimum=std::max(exposure.minimum,e->GetMin());
+            exposure.maximum=std::min(exposure.maximum,e->GetMax());
+            gain_max=std::min(gain_max,g->GetMax());
             CFloatPtr w=c->GetNodeMap().GetNode("BalanceRatio"); if(IsReadable(w)) wb_max=std::min(wb_max,w->GetMax());
         }
-        track("Exposure us",exposure,int(exp_max)); track("Gain x0.1 dB",gain,int(gain_max*10));
+        if (exposure.minimum > exposure.maximum)
+            throw std::runtime_error("Cameras have no shared exposure range");
+        exposure.value = std::clamp(exposure.value, exposure.minimum, exposure.maximum);
+        exposure.resetText();
+        track("Gain x0.1 dB",gain,int(gain_max*10));
         track("Exposure auto",exp_mode,2); track("Gain auto",gain_mode,2);
         track("White balance auto",wb_mode,2); track("Red x0.01",red,int(wb_max*100)); track("Blue x0.01",blue,int(wb_max*100));
-        cv::setMouseCallback(controls,mouse);
-        std::array<int,7> previous {-1,-1,-1,-1,-1,-1,-1};
+        cv::setMouseCallback(controls,mouse,&exposure);
+        std::array<int,6> previous {-1,-1,-1,-1,-1,-1};
+        double previous_exposure = -1;
         std::string status="Ready. Modes: 0 manual, 1 once, 2 continuous";
         std::array<cv::Mat,2> pair;
         ImageProcessor processor; unsigned index=0;
@@ -181,24 +255,26 @@ int main(int argc, char** argv) {
                   << "Preview: " << preview_fps << " FPS, width " << preview_width
                   << " (0 = native). Saved images retain native resolution.\n";
         auto apply = [&] {
-            std::array<int,7> now {cv::getTrackbarPos("Exposure us",controls),cv::getTrackbarPos("Gain x0.1 dB",controls),cv::getTrackbarPos("Exposure auto",controls),cv::getTrackbarPos("Gain auto",controls),cv::getTrackbarPos("White balance auto",controls),cv::getTrackbarPos("Red x0.01",controls),cv::getTrackbarPos("Blue x0.01",controls)};
-            if(now==previous) return;
+            std::array<int,6> now {cv::getTrackbarPos("Gain x0.1 dB",controls),cv::getTrackbarPos("Exposure auto",controls),cv::getTrackbarPos("Gain auto",controls),cv::getTrackbarPos("White balance auto",controls),cv::getTrackbarPos("Red x0.01",controls),cv::getTrackbarPos("Blue x0.01",controls)};
+            if(now==previous && exposure.value==previous_exposure) return;
             for (int side=0;side<2;++side) {
                 auto c=session.cameras[side];
                 try {
-                    if(now[2]!=previous[2]) enumeration(c,"ExposureAuto",modes[now[2]]);
-                    if(now[3]!=previous[3]) enumeration(c,"GainAuto",modes[now[3]]);
-                    if(now[2]==0 && (now[0]!=previous[0] || now[2]!=previous[2])) number(c,"ExposureTime",now[0]);
-                    if(now[3]==0 && (now[1]!=previous[1] || now[3]!=previous[3])) number(c,"Gain",now[1]/10.0);
-                    if(now[4]!=previous[4]) enumeration(c,"BalanceWhiteAuto",modes[now[4]]);
-                    if(now[4]==0) {
-                        if(now[5]!=previous[5] || now[4]!=previous[4]) { enumeration(c,"BalanceRatioSelector","Red"); number(c,"BalanceRatio",now[5]/100.0); }
-                        if(now[6]!=previous[6] || now[4]!=previous[4]) { enumeration(c,"BalanceRatioSelector","Blue"); number(c,"BalanceRatio",now[6]/100.0); }
+                    if(now[1]!=previous[1]) enumeration(c,"ExposureAuto",modes[now[1]]);
+                    if(now[2]!=previous[2]) enumeration(c,"GainAuto",modes[now[2]]);
+                    if(now[1]==0 && (exposure.value!=previous_exposure || now[1]!=previous[1]))
+                        number(c,"ExposureTime",exposure.value);
+                    if(now[2]==0 && (now[0]!=previous[0] || now[2]!=previous[2])) number(c,"Gain",now[0]/10.0);
+                    if(now[3]!=previous[3]) enumeration(c,"BalanceWhiteAuto",modes[now[3]]);
+                    if(now[3]==0) {
+                        if(now[4]!=previous[4] || now[3]!=previous[3]) { enumeration(c,"BalanceRatioSelector","Red"); number(c,"BalanceRatio",now[4]/100.0); }
+                        if(now[5]!=previous[5] || now[3]!=previous[3]) { enumeration(c,"BalanceRatioSelector","Blue"); number(c,"BalanceRatio",now[5]/100.0); }
                     }
                     status="Applied controls to both cameras";
                 } catch(const std::exception& e) { status=serials[side]+": "+e.what(); std::cerr<<status<<'\n'; }
             }
             previous=now;
+            previous_exposure=exposure.value;
         };
         apply();
         for(auto c:session.cameras) c->BeginAcquisition();
@@ -234,17 +310,28 @@ int main(int argc, char** argv) {
                 }
                 if(save_requested) { try { savePair(output,pair,index); status="Saved pair "+std::to_string(index-1)+" to "+output.string(); } catch(const std::exception& e) {status=e.what();} save_requested=false; }
             } else if(++failures>=30) throw std::runtime_error("Repeated capture failures: "+status);
-            if (status != displayed_status) {
-                cv::Mat panel(150,650,CV_8UC3,cv::Scalar(35,35,35));
+            if (status != displayed_status || exposure.redraw) {
+                cv::Mat panel(240,650,CV_8UC3,cv::Scalar(35,35,35));
                 cv::rectangle(panel,{10,15},{290,65},cv::Scalar(60,140,60),cv::FILLED);
                 cv::putText(panel,"SAVE IMAGE PAIR (S)",{20,47},cv::FONT_HERSHEY_SIMPLEX,.65,{255,255,255},1);
-                cv::putText(panel,"0: manual   1: once   2: continuous",{10,95},cv::FONT_HERSHEY_SIMPLEX,.55,{255,255,255},1);
-                cv::putText(panel,status.substr(0,85),{10,125},cv::FONT_HERSHEY_SIMPLEX,.4,{255,255,255},1);
+                cv::putText(panel,"Exposure (us)",{10,106},cv::FONT_HERSHEY_SIMPLEX,.6,{255,255,255},1);
+                cv::rectangle(panel,{180,80},{420,120},cv::Scalar(65,65,65),cv::FILLED);
+                cv::rectangle(panel,{180,80},{420,120},
+                    exposure.focused ? cv::Scalar(255,190,70) : cv::Scalar(150,150,150),2);
+                const auto input_text = exposure.text + (exposure.focused ? "|" : "");
+                cv::putText(panel,input_text,{190,106},cv::FONT_HERSHEY_SIMPLEX,.6,{255,255,255},1);
+                const auto hint = exposure.error.empty()
+                    ? "Click to type; Enter applies; Esc cancels" : exposure.error;
+                cv::putText(panel,hint,{10,150},cv::FONT_HERSHEY_SIMPLEX,.45,{255,255,255},1);
+                cv::putText(panel,"0: manual   1: once   2: continuous",{10,185},cv::FONT_HERSHEY_SIMPLEX,.55,{255,255,255},1);
+                cv::putText(panel,status.substr(0,85),{10,220},cv::FONT_HERSHEY_SIMPLEX,.4,{255,255,255},1);
                 cv::imshow(controls,panel);
                 displayed_status = status;
+                exposure.redraw = false;
             }
             int key=cv::waitKey(1)&255;
-            if(key==27 || key=='q') {
+            const bool editing_exposure = exposure.handleKey(key);
+            if(!editing_exposure && (key==27 || key=='q')) {
                 std::cout << "Closing viewer: Q/Esc pressed.\n";
                 break;
             }
@@ -252,8 +339,8 @@ int main(int argc, char** argv) {
                 std::cout << "Closing viewer: a previously visible window was closed.\n";
                 break;
             }
-            if(key=='s') save_requested=true;
-            if(key=='f') { fullscreen=!fullscreen; cv::setWindowProperty(view,cv::WND_PROP_FULLSCREEN,fullscreen?cv::WINDOW_FULLSCREEN:cv::WINDOW_NORMAL); }
+            if(!editing_exposure && key=='s') save_requested=true;
+            if(!editing_exposure && key=='f') { fullscreen=!fullscreen; cv::setWindowProperty(view,cv::WND_PROP_FULLSCREEN,fullscreen?cv::WINDOW_FULLSCREEN:cv::WINDOW_NORMAL); }
         }
         cv::destroyAllWindows();
         return 0;

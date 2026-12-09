@@ -1,4 +1,6 @@
 #include "spinnaker_grabber.hpp"
+#include "bayer_preview.hpp"
+#include "stereo_pairing.hpp"
 
 #include <stdexcept>
 #include <algorithm>
@@ -87,6 +89,56 @@ static void setInt(CameraPtr & cam, const std::string & node_name, int64_t value
     node->SetValue(value);
 }
 
+// Never interpret a missing or gated node as false.
+static std::string readNode(CameraPtr cam, const char * name)
+{
+    try {
+        INode * node = cam->GetNodeMap().GetNode(name);
+        if (!node || !IsAvailable(node)) return "unavailable";
+        if (!IsReadable(node)) return "unreadable";
+        CValuePtr value(node);
+        return value->ToString().c_str();
+    } catch (const Spinnaker::Exception & e) {
+        return std::string("error:") + e.what();
+    }
+}
+
+static bool nodeFalse(const std::string & value) {
+    return value == "false" || value == "0" || value == "False";
+}
+
+static FrameMetadata readSettings(CameraPtr cam)
+{
+    FrameMetadata result;
+    for (const char * name : {
+        "DeviceModelName", "DeviceSerialNumber", "DeviceFirmwareVersion", "PixelFormat",
+        "PixelColorFilter", "PixelSize", "AdcBitDepth", "PixelDynamicRangeMin",
+        "PixelDynamicRangeMax", "Width", "Height", "WidthMax", "HeightMax", "OffsetX", "OffsetY",
+        "BinningSelector", "BinningHorizontal", "BinningVertical", "DecimationSelector",
+        "DecimationHorizontal", "DecimationVertical", "ReverseX", "ReverseY", "IspEnable",
+        "GammaEnable", "Gamma", "LUTSelector", "LUTEnable", "ColorTransformationSelector",
+        "ColorTransformationEnable", "SaturationEnable", "SharpeningEnable", "BlackLevel",
+        "BlackLevelClampingEnable", "BalanceWhiteAuto", "ExposureAuto", "ExposureMode",
+        "GainAuto", "GainSelector", "Gain", "ExposureTime", "AcquisitionMode", "AcquisitionFrameRateEnable", "AcquisitionFrameRate",
+        "AcquisitionResultingFrameRate", "DeviceLinkThroughputLimit", "TestPattern",
+        "TriggerMode", "TriggerSelector", "TriggerSource", "TriggerActivation", "TriggerOverlap",
+        "TriggerDelay", "ChunkModeActive"}) result[name] = readNode(cam, name);
+    return result;
+}
+
+static void readWhiteBalance(CameraPtr cam, FrameMetadata & metadata)
+{
+    const auto original = readNode(cam, "BalanceRatioSelector");
+    for (const char * channel : {"Red", "Blue"}) {
+        setEnum(cam, "BalanceRatioSelector", channel);
+        const bool selected = readNode(cam, "BalanceRatioSelector") == channel;
+        metadata[std::string("BalanceRatio") + channel] = selected ?
+            readNode(cam, "BalanceRatio") : "unavailable";
+    }
+    setEnum(cam, "BalanceRatioSelector", original);
+    metadata["BalanceRatioSource"] = "node_sample_after_receipt_not_frame_latched";
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SpinnakerGrabber
 // ─────────────────────────────────────────────────────────────────────────────
@@ -94,6 +146,11 @@ static void setInt(CameraPtr & cam, const std::string & node_name, int64_t value
 SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
 : cfg_(cfg)
 {
+    if (cfg_.acquisition_mode != "legacy" && cfg_.acquisition_mode != "raw_bayer")
+        throw std::invalid_argument("acquisition_mode must be legacy or raw_bayer");
+    if (!std::isfinite(cfg_.frame_rate) || cfg_.frame_rate <= 0)
+        throw std::invalid_argument("frame_rate must be positive and finite");
+    if (cfg_.acquisition_mode == "raw_bayer") bayerFormat(cfg_.raw_pixel_format);
     system_ = System::GetInstance();
     CameraList camList = system_->GetCameras();
     const unsigned int num_cams = camList.GetSize();
@@ -106,6 +163,19 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
     }
     if (!cfg_.serial_right.empty()) {
         cam_right_ = findCameraBySerial(camList, cfg_.serial_right);
+    }
+
+    if (cfg_.acquisition_mode == "raw_bayer" &&
+        ((cfg_.serial_left.empty() != cfg_.serial_right.empty()) ||
+         (!cfg_.serial_left.empty() && !cam_left_) ||
+         (!cfg_.serial_right.empty() && !cam_right_) ||
+         (cam_left_ && cam_right_ && getCameraSerial(cam_left_) == getCameraSerial(cam_right_)))) {
+        camList.Clear();
+        cam_left_ = nullptr;
+        cam_right_ = nullptr;
+        system_->ReleaseInstance();
+        system_ = nullptr;
+        throw std::runtime_error("raw_bayer requires two distinct cameras matching configured serials");
     }
 
     // Auto-detection fallback: "believe in what you get from cameras"
@@ -140,13 +210,12 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
 
     camList.Clear();
 
-    // Default sync tolerance to half the frame period in milliseconds
-    if (cfg_.sync_tolerance_ms > 0.0) {
-        sync_tol_ms_ = cfg_.sync_tolerance_ms;
-    } else {
-        double frame_period_ms = (cfg_.frame_rate > 0.0) ? (1000.0 / cfg_.frame_rate) : 33.3;
-        sync_tol_ms_ = frame_period_ms * 0.75; // allow up to 75% frame period difference
-    }
+    sync_tol_ms_ = pairingToleranceMs(cfg_.frame_rate, cfg_.sync_tolerance_ms, cfg_.trigger_mode);
+    if (!cfg_.trigger_mode && cfg_.sync_tolerance_ms > 0 && sync_tol_ms_ > cfg_.sync_tolerance_ms)
+        RCLCPP_WARN(rclcpp::get_logger("SpinnakerGrabber"),
+            "Free-run arrival tolerance raised from %.3f to %.3f ms; this does not synchronize exposures",
+            cfg_.sync_tolerance_ms, sync_tol_ms_);
+
 }
 
 SpinnakerGrabber::~SpinnakerGrabber()
@@ -167,8 +236,47 @@ GrabberStats SpinnakerGrabber::stats() const
 
 void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
 {
+    auto & settings = is_left ? left_settings_ : right_settings_;
+    const bool raw_mode = cfg_.acquisition_mode == "raw_bayer";
+    std::string transport = "unavailable";
+    CEnumerationPtr device_type = cam->GetTLDeviceNodeMap().GetNode("DeviceType");
+    if (IsAvailable(device_type) && IsReadable(device_type)) {
+        CEnumEntryPtr entry = device_type->GetCurrentEntry();
+        if (IsAvailable(entry) && IsReadable(entry)) transport = entry->GetSymbolic().c_str();
+    }
+    settings["DeviceType"] = transport;
+    if (isGigETransport(transport)) configurePTP(cam);
+    settings["PTP_configuration"] = isGigETransport(transport) ? readNode(cam,"GevIEEE1588") : "skipped_non_GigE";
+    if (isGigETransport(transport)) {
+        settings["GevIEEE1588Mode"] = readNode(cam,"GevIEEE1588Mode");
+        settings["GevIEEE1588Status"] = readNode(cam,"GevIEEE1588Status");
+    }
+    RCLCPP_INFO(rclcpp::get_logger("SpinnakerGrabber"), "Camera %s transport=%s, PTP=%s",
+        getCameraSerial(cam).c_str(), transport.c_str(), settings["PTP_configuration"].c_str());
+    if (raw_mode) {
+        setEnum(cam, "AcquisitionMode", "Continuous");
+        // Reset persisted geometry, including binning=1 (legacy only writes >1).
+        setEnum(cam, "BinningSelector", "All");
+        setInt(cam, "BinningHorizontal", 1);
+        setInt(cam, "BinningVertical", 1);
+        setEnum(cam, "DecimationSelector", "All");
+        setInt(cam, "DecimationHorizontal", 1);
+        setInt(cam, "DecimationVertical", 1);
+        setInt(cam, "OffsetX", 0);
+        setInt(cam, "OffsetY", 0);
+        setBool(cam, "ReverseX", false);
+        setBool(cam, "ReverseY", false);
+        for (const char * dimension : {"Width", "Height"}) {
+            CIntegerPtr node = cam->GetNodeMap().GetNode(dimension);
+            if (IsAvailable(node) && IsWritable(node)) node->SetValue(node->GetMax());
+        }
+    }
     // ── Pixel format — keep as raw Bayer ─────────────────────────────────────
-    setEnum(cam, "PixelFormat", "BayerRG8");
+    const std::string pixel_format = raw_mode ? cfg_.raw_pixel_format : "BayerRG8";
+    setEnum(cam, "PixelFormat", pixel_format);
+    if (raw_mode && bayerFormat(pixel_format).bits > 8) {
+        setEnum(cam, "AdcBitDepth", "Bit" + std::to_string(bayerFormat(pixel_format).bits));
+    }
 
     // Host CCM is applied after demosaicing; avoid applying a second camera CCM.
     if (cfg_.host_color_correction) {
@@ -181,7 +289,7 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     }
 
     // ── Binning ───────────────────────────────────────────────────────────────
-    if (cfg_.binning > 1) {
+    if (!raw_mode && cfg_.binning > 1) {
         setInt(cam, "BinningHorizontal", cfg_.binning);
         setInt(cam, "BinningVertical",   cfg_.binning);
     }
@@ -206,10 +314,53 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     }
 
     // ── White balance ─────────────────────────────────────────────────────────
-    if (cfg_.balance_white_auto) {
+    if (!raw_mode && cfg_.balance_white_auto) {
         setEnum(cam, "BalanceWhiteAuto", "Continuous");
     } else {
         setEnum(cam, "BalanceWhiteAuto", "Off");
+    }
+
+    if (raw_mode) {
+        // Try disabling individual processing stages before ISP gates their nodes.
+        setBool(cam, "GammaEnable", false);
+        setEnum(cam, "LUTSelector", "LUT1");
+        setBool(cam, "LUTEnable", false);
+        setEnum(cam, "ColorTransformationSelector", "RGBtoRGB");
+        setBool(cam, "ColorTransformationEnable", false);
+        setBool(cam, "SaturationEnable", false);
+        setBool(cam, "SharpeningEnable", false);
+        readWhiteBalance(cam, settings);
+        for (const char * name : {"GammaEnable", "LUTEnable", "ColorTransformationEnable"})
+            settings[std::string(name) + "BeforeIspBypass"] = readNode(cam, name);
+        setBool(cam, "IspEnable", false);
+        if (bayerFormat(pixel_format).bits > 8) {
+            // Retry after bypass in case ISP dependencies gated this node earlier.
+            const auto adc = "Bit" + std::to_string(bayerFormat(pixel_format).bits);
+            setEnum(cam, "AdcBitDepth", adc);
+            if (readNode(cam, "AdcBitDepth") != adc)
+                throw std::runtime_error("Cannot verify requested ADC depth " + adc);
+            setFloat(cam, "AcquisitionFrameRate", cfg_.frame_rate);
+            setFloat(cam, "ExposureTime", exp_us);
+        }
+        // A verified ISP bypass is mandatory. Gated gamma/LUT nodes remain unknown,
+        // never silently reported as disabled.
+        if (!nodeFalse(readNode(cam, "IspEnable")))
+            throw std::runtime_error("raw_bayer requires readable, disabled IspEnable");
+        for (const char * stage : {"GammaEnable", "LUTEnable", "ColorTransformationEnable"}) {
+            const auto value = readNode(cam, stage);
+            if (value == "true" || value == "True" || value == "1")
+                throw std::runtime_error(std::string("Processing stage still enabled: ") + stage);
+        }
+        if (readNode(cam, "AcquisitionMode") != "Continuous")
+            throw std::runtime_error("Cannot verify continuous acquisition mode");
+        const auto width_max = readNode(cam, "WidthMax");
+        const auto height_max = readNode(cam, "HeightMax");
+        if (width_max == "unavailable" || height_max == "unavailable" ||
+            readNode(cam, "PixelFormat") != pixel_format ||
+            readNode(cam, "Width") != width_max || readNode(cam, "Height") != height_max ||
+            readNode(cam, "OffsetX") != "0" || readNode(cam, "OffsetY") != "0" ||
+            !nodeFalse(readNode(cam, "ReverseX")) || !nodeFalse(readNode(cam, "ReverseY")))
+            throw std::runtime_error("raw_bayer requires full camera resolution with requested pixel format, zero ROI offset, no mirrors");
     }
 
     // ── Chunk data (FrameID + Timestamp) ──────────────────────────────────────
@@ -222,6 +373,12 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     enableChunk("FrameID");
     enableChunk("Timestamp");
     enableChunk("ExposureTime");
+    enableChunk("Gain");
+    for (const char * name : {"FrameID", "Timestamp", "ExposureTime", "Gain"}) {
+        setEnum(cam, "ChunkSelector", name);
+        settings[std::string("ChunkEnable_") + name] =
+            readNode(cam, "ChunkSelector") == name ? readNode(cam, "ChunkEnable") : "unavailable";
+    }
 
     // ── Trigger ───────────────────────────────────────────────────────────────
     if (cfg_.trigger_mode) {
@@ -238,6 +395,11 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
         setEnum(cam, "TriggerMode", "Off");
     }
 
+    if (raw_mode && (readNode(cam, "TriggerMode") != (cfg_.trigger_mode ? "On" : "Off") ||
+        (cfg_.trigger_mode && (readNode(cam, "TriggerSource") != cfg_.trigger_source ||
+         readNode(cam, "TriggerActivation") != cfg_.trigger_activation))))
+        throw std::runtime_error("Cannot verify requested trigger configuration");
+
     // ── Stream buffer ─────────────────────────────────────────────────────────
     INodeMap & sNodeMap = cam->GetTLStreamNodeMap();
     CEnumerationPtr bufHandling = sNodeMap.GetNode("StreamBufferHandlingMode");
@@ -246,29 +408,57 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
         if (IsAvailable(entry)) bufHandling->SetIntValue(entry->GetValue());
     }
 
+    for (const auto & [name, value] : readSettings(cam)) settings[name] = value;
+    settings["acquisition_mode"] = cfg_.acquisition_mode;
+    settings["host_processing"] = "none";
+    settings["raw_processing_evidence"] = raw_mode ?
+        "IspEnable_readback_false; gated_stages_unknown_see_individual_readbacks" : "legacy";
+    settings["ExposureTime_node_at_configuration_us"] = readNode(cam, "ExposureTime");
+    settings["Gain_node_at_configuration_dB"] = readNode(cam, "Gain");
+    settings["settings_source"] = "node_readback_before_acquisition";
+    settings["white_balance_application"] = raw_mode ? "ISP_bypassed" : "camera_ISP_dependent";
+    std::cout << "[SpinnakerGrabber] effective settings " << metadataJson(settings) << "\n";
+
     std::cout << "[SpinnakerGrabber] Camera (" << (is_left ? "Left" : "Right")
               << " " << (is_left ? cfg_.serial_left : cfg_.serial_right)
               << ") configured: " << (cfg_.trigger_mode ? "HW Trigger (" + cfg_.trigger_source + ")" : "Continuous")
               << ", FPS target=" << cfg_.frame_rate
               << ", Exp=" << exp_us << " us\n";
 }
+void SpinnakerGrabber::configurePTP(Spinnaker::CameraPtr cam)
+{
+    // This method is invoked only for TL DeviceType=GigEVision.
+    CBooleanPtr enable = cam->GetNodeMap().GetNode("GevIEEE1588");
+    if (!IsAvailable(enable) || !IsWritable(enable)) {
+        RCLCPP_WARN(rclcpp::get_logger("SpinnakerGrabber"),
+            "GigE camera %s: PTP enable unavailable/read-only; state=%s",
+            getCameraSerial(cam).c_str(), readNode(cam,"GevIEEE1588").c_str());
+        return;
+    }
+    enable->SetValue(false);
+    setEnum(cam,"GevIEEE1588Mode","SlaveOnly");
+    enable->SetValue(true);
+    if (!IsReadable(enable) || !enable->GetValue())
+        throw std::runtime_error("Cannot verify GigE PTP enable");
+    // SlaveOnly follows the new camera setup; lock requires a network PTP master.
+    // Enabling PTP alone does not synchronize exposures or change pairing policy.
 
+}
 void SpinnakerGrabber::start()
 {
     if (running_.load()) return;
 
-    if (!cam_left_->IsInitialized())  cam_left_->Init();
-    if (!cam_right_->IsInitialized()) cam_right_->Init();
-
-    configureCamera(cam_left_,  true);
-    configureCamera(cam_right_, false);
-
-    // Arm acquisition on both cameras before threads run (essential for HW trigger)
-    cam_left_->BeginAcquisition();
-    cam_right_->BeginAcquisition();
+    try {
+        if (!cam_left_->IsInitialized())  cam_left_->Init();
+        if (!cam_right_->IsInitialized()) cam_right_->Init();
+        configureCamera(cam_left_, true);
+        configureCamera(cam_right_, false);
+        // Arm BOTH cameras before starting the external trigger.
+        cam_left_->BeginAcquisition();
+        cam_right_->BeginAcquisition();
+    } catch (...) { stop(); throw; }
 
     running_.store(true);
-    started_ = true;
 
     left_grab_thread_  = std::thread(&SpinnakerGrabber::grabThread, this, cam_left_,  true);
     right_grab_thread_ = std::thread(&SpinnakerGrabber::grabThread, this, cam_right_, false);
@@ -277,7 +467,7 @@ void SpinnakerGrabber::start()
 
 void SpinnakerGrabber::stop()
 {
-    if (!started_) return;
+    if (!system_) return;
     running_.store(false);
 
     cv_.notify_all();
@@ -286,15 +476,16 @@ void SpinnakerGrabber::stop()
     if (right_grab_thread_.joinable()) right_grab_thread_.join();
     if (sync_thread_.joinable())       sync_thread_.join();
 
-    started_ = false;
+    left_queue_.clear();
+    right_queue_.clear();
 
-    try {
-        if (cam_left_  && cam_left_->IsStreaming())  cam_left_->EndAcquisition();
-        if (cam_right_ && cam_right_->IsStreaming()) cam_right_->EndAcquisition();
-        if (cam_left_)  cam_left_->DeInit();
-        if (cam_right_) cam_right_->DeInit();
-    } catch (const Spinnaker::Exception & e) {
-        std::cerr << "SpinnakerGrabber::stop exception: " << e.what() << "\n";
+    for (CameraPtr cam : {cam_left_, cam_right_}) {
+        try {
+            if (cam && cam->IsStreaming()) cam->EndAcquisition();
+            if (cam && cam->IsInitialized()) cam->DeInit();
+        } catch (const Spinnaker::Exception & e) {
+            std::cerr << "SpinnakerGrabber::stop exception: " << e.what() << "\n";
+        }
     }
 
     cam_left_ = nullptr;
@@ -302,6 +493,7 @@ void SpinnakerGrabber::stop()
 
     if (system_) {
         system_->ReleaseInstance();
+        system_ = nullptr;
     }
 }
 
@@ -323,19 +515,54 @@ void SpinnakerGrabber::grabThread(CameraPtr cam, bool is_left)
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count());
 
-            ChunkData chunk  = raw->GetChunkData();
-            uint64_t  fid    = static_cast<uint64_t>(chunk.GetFrameID());
-            uint64_t  ts_ns  = static_cast<uint64_t>(chunk.GetTimestamp());
+            // RAII guarantees SDK buffer return even if metadata/copy throws.
+            auto release = std::shared_ptr<void>(raw->GetData(), [raw](void *) { raw->Release(); });
+            RawFrame frame;
+            frame.metadata = is_left ? left_settings_ : right_settings_;
+            frame.frame_id = raw->GetFrameID();
+            frame.timestamp_ns = raw->GetTimeStamp();
+            frame.received_at = std::chrono::steady_clock::now();
+            frame.host_ns = now_ns;
+            auto & metadata = frame.metadata;
+            metadata["camera"] = is_left ? "left" : "right";
+            metadata["serial"] = is_left ? cfg_.serial_left : cfg_.serial_right;
+            metadata["frame_id"] = std::to_string(frame.frame_id);
+            metadata["timestamp_ns"] = std::to_string(frame.timestamp_ns);
+            metadata["timestamp_clock"] = "camera_clock_unmapped";
+            metadata["host_receipt_ns"] = std::to_string(now_ns);
+            metadata["pixel_format"] = raw->GetPixelFormatName().c_str();
+            const auto expected = cfg_.acquisition_mode == "raw_bayer" ? cfg_.raw_pixel_format : "BayerRG8";
+            if (raw->GetPixelFormat() != sdkBayerFormat(expected))
+                throw std::runtime_error("Unexpected Bayer payload format");
+            const auto format = bayerFormat(expected);
+            const auto row_bytes = format.rowBytes(raw->GetWidth());
+            metadata["cfa"] = "RGGB";
+            metadata["width"] = std::to_string(raw->GetWidth());
+            metadata["height"] = std::to_string(raw->GetHeight());
+            metadata["sdk_stride_bytes"] = std::to_string(raw->GetStride());
+            metadata["valid_bits"] = std::to_string(format.bits);
+            metadata["storage_bits"] = format.bits == 8 ? "8" : "packed_groups";
+            metadata["packing_group_pixels"] = std::to_string(format.group_pixels);
+            metadata["packing_group_bytes"] = std::to_string(format.group_bytes);
+            metadata["bit_alignment"] = format.bits == 8 ? "byte" : "format_defined_PFNC";
+            metadata["packing"] = format.name;
+            metadata["row_bytes"] = std::to_string(row_bytes);
+            metadata["ExposureTime_us"] = "unavailable";
+            metadata["Gain_dB"] = "unavailable";
+            // Only chunk values are exposure-latched. Never substitute a current
+            // node value and pretend it belongs to this image.
+            try { metadata["ExposureTime_us"] = std::to_string(raw->GetChunkData().GetExposureTime()); }
+            catch (const Spinnaker::Exception &) {}
+            try { metadata["Gain_dB"] = std::to_string(raw->GetChunkData().GetGain()); }
+            catch (const Spinnaker::Exception &) {}
+            metadata["exposure_gain_source"] = "chunk_or_unavailable";
+            if (cfg_.acquisition_mode == "legacy") readWhiteBalance(cam, metadata);
+            cv::Mat view(static_cast<int>(raw->GetHeight()), static_cast<int>(row_bytes),
+                         CV_8UC1, raw->GetData(), raw->GetStride());
+            frame.image = view.clone(); // sole acquisition copy; releases USB buffers promptly
+            metadata["stride_bytes"] = std::to_string(frame.image.step[0]);
+            release.reset();
 
-            const auto received_at = std::chrono::steady_clock::now();
-            int w = static_cast<int>(raw->GetWidth());
-            int h = static_cast<int>(raw->GetHeight());
-            // Respect SDK row padding; own the pixels before releasing its buffer.
-            cv::Mat view(h, w, CV_8UC1, raw->GetData(), raw->GetStride());
-            cv::Mat bayer = view.clone();
-            raw->Release();
-
-            RawFrame frame{std::move(bayer), fid, ts_ns, received_at, now_ns};
             consecutive_errors = 0;
 
             {
@@ -350,7 +577,7 @@ void SpinnakerGrabber::grabThread(CameraPtr cam, bool is_left)
             }
             cv_.notify_one();
 
-        } catch (const Spinnaker::Exception & e) {
+        } catch (const std::exception & e) {
             if (!running_.load()) break;
 
             ++consecutive_errors;
@@ -389,40 +616,10 @@ void SpinnakerGrabber::syncThread()
 
             if (!running_.load()) break;
 
-            while (!left_queue_.empty() && !right_queue_.empty()) {
-                const auto & l = left_queue_.front();
-                const auto & r = right_queue_.front();
-
-                // If hardware trigger with matching FrameIDs
-                if (cfg_.trigger_mode && l.frame_id == r.frame_id) {
-                    left_frame = std::move(left_queue_.front());
-                    right_frame = std::move(right_queue_.front());
-                    left_queue_.pop_front();
-                    right_queue_.pop_front();
-                    matched = true;
-                    break;
-                }
-
-                // Match by arrival host timestamp (ns)
-                int64_t dt_ns = static_cast<int64_t>(l.host_ns) - static_cast<int64_t>(r.host_ns);
-
-                if (std::abs(dt_ns) <= tol_ns) {
-                    left_frame = std::move(left_queue_.front());
-                    right_frame = std::move(right_queue_.front());
-                    left_queue_.pop_front();
-                    right_queue_.pop_front();
-                    matched = true;
-                    break;
-                } else if (dt_ns > tol_ns) {
-                    // Left arrived later than right -> Right is too old, discard right
-                    right_queue_.pop_front();
-                    n_dropped_++;
-                } else {
-                    // Right arrived later than left -> Left is too old, discard left
-                    left_queue_.pop_front();
-                    n_dropped_++;
-                }
-            }
+            uint64_t discarded = 0;
+            matched = popStereoPair(left_queue_, right_queue_, cfg_.trigger_mode,
+                                    tol_ns, left_frame, right_frame, discarded);
+            n_dropped_ += discarded;
         }
 
         if (matched) {

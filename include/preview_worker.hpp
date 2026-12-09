@@ -43,6 +43,11 @@ public:
     /// Push a new stereo frame. Drops oldest if queue is full (best-effort).
     void push(StereoFramePtr frame);
 
+    bool hasSubscribers() const {
+        return (pub_left_ && pub_left_->get_subscription_count() > 0) ||
+               (pub_right_ && pub_right_->get_subscription_count() > 0);
+    }
+
     void start();
     void stop();
 
