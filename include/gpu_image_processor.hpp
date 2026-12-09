@@ -18,6 +18,7 @@ struct DeviceImage {
 struct GpuStereoFrame {
     std::shared_ptr<DeviceImage> left, right; // Unrectified RGB8 for Retinify.
     std::shared_ptr<DeviceImage> preview_left, preview_right; // Sized RGB8.
+    std::shared_ptr<DeviceImage> slam_left, slam_right; // Native GRAY8 after GPU color correction.
     cudaEvent_t ready{nullptr};
     // Upload sources must outlive the producer event (including dropped queue entries).
     cv::Mat host_left_owner, host_right_owner;
@@ -29,6 +30,7 @@ struct GpuStereoFrame {
 struct GpuProcessingConfig {
     cv::Matx33f ccm_left{cv::Matx33f::eye()}, ccm_right{cv::Matx33f::eye()};
     bool color_correction{false}, clahe{false};
+    bool output_srgb{false}; // Encode linear corrected RGB before RGB8/CLAHE.
     double clahe_clip{2.0};
     int clahe_tiles{8};
     int depth_width{0}, depth_height{0};
@@ -42,7 +44,7 @@ public:
     explicit GpuImageProcessor(const GpuProcessingConfig &config);
     ~GpuImageProcessor();
     std::shared_ptr<GpuStereoFrame> process(const cv::Mat &left, const FrameMetadata &left_meta,
-        const cv::Mat &right, const FrameMetadata &right_meta, bool depth, bool preview);
+        const cv::Mat &right, const FrameMetadata &right_meta, bool depth, bool preview, bool slam = false);
     GpuImageProcessor(const GpuImageProcessor &) = delete;
     GpuImageProcessor &operator=(const GpuImageProcessor &) = delete;
 private:

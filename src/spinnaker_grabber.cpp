@@ -431,13 +431,16 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     settings["Gain_node_at_configuration_dB"] = readNode(cam, "Gain");
     settings["settings_source"] = "node_readback_before_acquisition";
     settings["white_balance_application"] = raw_mode ? "ISP_bypassed" : "camera_ISP_dependent";
+    settings["derived_output_transfer"] = cfg_.derived_output_srgb ? "sRGB" : "linear";
     const auto &profile_path = is_left ? cfg_.color_profile_left : cfg_.color_profile_right;
     if (!profile_path.empty()) {
         const auto profile = loadCameraColorProfile(profile_path);
         if (profile.serial != getCameraSerial(cam))
             throw std::runtime_error("Connected camera serial differs from color profile");
         settings["derived_color_profile"] = profile.path;
-        settings["derived_color_order"] = "demosaic_linear_RGB;white_balance;CCM;RGB8;optional_CLAHE";
+        settings["derived_color_order"] = cfg_.derived_output_srgb ?
+            "demosaic_linear_RGB;white_balance;CCM;sRGB;RGB8;optional_CLAHE" :
+            "demosaic_linear_RGB;white_balance;CCM;RGB8;optional_CLAHE";
         settings["derived_color_application"] = "host_only_raw_unchanged";
         auto precise = [](double value) {
             std::ostringstream out;

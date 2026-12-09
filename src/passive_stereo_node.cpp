@@ -69,6 +69,7 @@ void PassiveStereoNode::declareParameters()
     declare_parameter("gain_auto",          false);
     declare_parameter("balance_white_auto", true);
     declare_parameter("color_correction_enabled", false);
+    declare_parameter("color_output_transfer", std::string("auto")); // auto | linear | srgb
     declare_parameter("color_profile_left", std::string(""));
     declare_parameter("color_profile_right", std::string(""));
     declare_parameter("color_correction_backend", std::string("spinnaker"));
@@ -177,6 +178,10 @@ void PassiveStereoNode::init()
     const auto left_profile = get_parameter("color_profile_left").as_string();
     const auto right_profile = get_parameter("color_profile_right").as_string();
     const bool profiles = !left_profile.empty() || !right_profile.empty();
+    const auto transfer = get_parameter("color_output_transfer").as_string();
+    if (transfer != "auto" && transfer != "linear" && transfer != "srgb")
+        throw std::invalid_argument("color_output_transfer must be auto, linear or srgb");
+    color_output_srgb_ = transfer == "srgb" || (transfer == "auto" && profiles);
     if (profiles) {
         if (left_profile.empty() || right_profile.empty() || !raw_bayer_mode_)
             throw std::invalid_argument("Color profiles require both files and acquisition_mode=raw_bayer");
@@ -201,8 +206,11 @@ void PassiveStereoNode::init()
             color_ccm_left_ = effective(left_profile, "left", "cam_left_serial");
             color_ccm_right_ = effective(right_profile, "right", "cam_right_serial");
         }
-        RCLCPP_INFO(get_logger(), "RGB color matrices enabled (CPU backend=%s; CUDA uses fused per-camera matrices)", backend.c_str());
+        RCLCPP_INFO(get_logger(), "RGB color matrices enabled (CPU backend=%s; CUDA uses fused per-camera matrices)",
+            color_output_srgb_ ? "opencv_float_srgb" : backend.c_str());
     }
+    RCLCPP_INFO(get_logger(), "Processed RGB output transfer=%s (camera RAW unchanged)",
+        color_output_srgb_ ? "sRGB" : "linear");
 
     const auto trigger_generator = get_parameter("trigger_generator").as_string();
     if (trigger_generator != "gpio" && trigger_generator != "pwm" && trigger_generator != "external")
@@ -246,7 +254,7 @@ void PassiveStereoNode::init()
     }
 
     // ── Feature flags ──────────────────────────────────────────────────────────
-    slam_enabled_    = !raw_bayer_mode_ && get_parameter("slam_enabled").as_bool();
+    slam_enabled_    = get_parameter("slam_enabled").as_bool();
     disp_enabled_    = get_parameter("disparity_enabled").as_bool();
     prev_enabled_    = get_parameter("preview_enabled").as_bool();
     trigger_enabled_ = get_parameter("trigger_mode").as_bool();
@@ -257,8 +265,6 @@ void PassiveStereoNode::init()
 
     const bool send_vision = get_parameter("mavlink_enabled").as_bool();
     const bool align_to_ekf = get_parameter("slam_ekf_alignment").as_bool();
-    if (raw_bayer_mode_ && (send_vision || align_to_ekf))
-        throw std::invalid_argument("raw_bayer bypasses SLAM; disable mavlink_enabled/slam_ekf_alignment");
     if (send_vision || align_to_ekf) startMavlink(send_vision, align_to_ekf);
 
     // ── SLAM Worker ────────────────────────────────────────────────────────────
@@ -393,7 +399,7 @@ void PassiveStereoNode::init()
     }
 
     if (raw_bayer_mode_) {
-        RCLCPP_INFO(get_logger(), "raw_bayer: snapshot bytes preserved; SLAM bypassed; GPU preview/Retinify follow their enable flags");
+        RCLCPP_INFO(get_logger(), "raw_bayer: snapshot bytes preserved; SLAM consumes processed grayscale; GPU preview/Retinify follow their enable flags");
         raw_left_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("left/image_raw"), sensor_qos);
         raw_right_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("right/image_raw"), sensor_qos);
         metadata_left_pub_ = create_publisher<std_msgs::msg::String>(mk("left/raw_metadata"), sensor_qos);
@@ -427,6 +433,7 @@ void PassiveStereoNode::init()
     cam_cfg.gain_db                = get_parameter("gain").as_double();
     cam_cfg.gain_auto              = get_parameter("gain_auto").as_bool();
     cam_cfg.host_color_correction  = color_correction_enabled_;
+    cam_cfg.derived_output_srgb = color_output_srgb_;
     cam_cfg.color_profile_left = left_profile;
     cam_cfg.color_profile_right = right_profile;
     cam_cfg.balance_white_auto     = get_parameter("balance_white_auto").as_bool();
@@ -569,28 +576,28 @@ void PassiveStereoNode::onStereoFrame(
         }
     }
 
-    // SLAM never waits for color conversion. Consumers do not modify this frame.
+    // Legacy SLAM consumes Bayer8 directly; packed RAW SLAM follows preprocessing.
     if (raw_recorder_) raw_recorder_->push(frame);
-    if (slam_worker_) slam_worker_->push(frame);
+    if (slam_worker_ && !raw_bayer_mode_) slam_worker_->push(frame);
     if (raw_bayer_mode_ || disp_worker_ || prev_worker_) preprocess_queue_.push(std::move(frame));
 }
 
 void PassiveStereoNode::preprocessThread()
 {
-    // The stream and buffers belong only to the color worker. SLAM still receives
-    // raw Bayer frames first and never waits for GPU color conversion.
+    // Packed Bayer is unpacked and color corrected once, then shared by consumers.
     std::unique_ptr<GpuImageProcessor> gpu_processor;
     GpuProcessingConfig gpu_config;
     RateLimiter gpu_depth_limiter, gpu_preview_limiter;
     Spinnaker::ImageProcessor preview_processor;
     const bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
-    const bool sdk_ccm = !use_cuda && color_correction_enabled_ &&
+    const bool sdk_ccm = !use_cuda && !color_output_srgb_ && color_correction_enabled_ &&
         get_parameter("color_correction_backend").as_string() == "spinnaker";
     Spinnaker::CCMSettings left_settings, right_settings;
     try {
         if (use_cuda) {
             auto &config = gpu_config;
             config.color_correction = color_correction_enabled_;
+            config.output_srgb = color_output_srgb_;
             config.ccm_left = color_ccm_left_; config.ccm_right = color_ccm_right_;
             config.clahe = get_parameter("enable_clahe").as_bool();
             config.clahe_clip = get_parameter("clahe_clip_limit").as_double();
@@ -655,11 +662,13 @@ void PassiveStereoNode::preprocessThread()
                 (depth_hz <= 0 || gpu_depth_limiter.ready(stamp,depth_hz));
             const bool preview = prev_worker_ && prev_worker_->hasSubscribers() &&
                 (preview_hz <= 0 || gpu_preview_limiter.ready(stamp,preview_hz));
-            if (!depth && !preview) continue;
+            const bool slam = raw_bayer_mode_ && slam_worker_;
+            if (!depth && !preview && !slam) continue;
             try {
                 if (!gpu_processor) gpu_processor = std::make_unique<GpuImageProcessor>(gpu_config);
                 color_frame->gpu = gpu_processor->process(raw_frame->left_raw,raw_frame->left_metadata,
-                    raw_frame->right_raw,raw_frame->right_metadata,depth,preview);
+                    raw_frame->right_raw,raw_frame->right_metadata,depth,preview,slam);
+                if (slam) slam_worker_->push(color_frame);
                 if (depth) disp_worker_->push(color_frame);
                 if (preview) prev_worker_->push(color_frame);
             } catch (const std::exception &e) {
@@ -680,14 +689,14 @@ void PassiveStereoNode::preprocessThread()
             cv::cvtColor(raw_frame->left_raw, color_frame->left_rgb, cv::COLOR_BayerRGGB2RGB);
             cv::cvtColor(raw_frame->right_raw, color_frame->right_rgb, cv::COLOR_BayerRGGB2RGB);
         }
-        if (color_correction_enabled_) {
+        if (color_correction_enabled_ || color_output_srgb_) {
             try {
                 if (sdk_ccm) {
                     correctRgbSpinnaker(color_frame->left_rgb, left_settings);
                     correctRgbSpinnaker(color_frame->right_rgb, right_settings);
                 } else {
-                    correctRgb(color_frame->left_rgb, color_ccm_left_);
-                    correctRgb(color_frame->right_rgb, color_ccm_right_);
+                    correctRgb(color_frame->left_rgb, color_correction_enabled_ ? color_ccm_left_ : cv::Matx33f::eye(), color_output_srgb_);
+                    correctRgb(color_frame->right_rgb, color_correction_enabled_ ? color_ccm_right_ : cv::Matx33f::eye(), color_output_srgb_);
                 }
             } catch (const std::exception & e) {
                 RCLCPP_ERROR(get_logger(), "Color correction failed: %s", e.what());
@@ -695,6 +704,7 @@ void PassiveStereoNode::preprocessThread()
                 return;
             }
         }
+        if (raw_bayer_mode_ && slam_worker_) slam_worker_->push(color_frame);
         if (disp_worker_) disp_worker_->push(color_frame);
         if (prev_worker_) prev_worker_->push(color_frame);
     }

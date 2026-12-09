@@ -1,4 +1,6 @@
 #include "slam_worker.hpp"
+#include "gpu_image_processor.hpp"
+#include "bayer_format.hpp"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -298,11 +300,16 @@ void SlamWorker::publishTrackedImage(const rclcpp::Time & stamp)
 
 void SlamWorker::run()
 {
+    cudaStream_t download_stream = nullptr;
+    struct StreamCleanup {
+        cudaStream_t &stream;
+        ~StreamCleanup() { if(stream) cudaStreamDestroy(stream); }
+    } stream_cleanup{download_stream};
     std::ofstream trace;
     if (!cfg_.trace_path.empty()) {
         trace.open(cfg_.trace_path);
         if (!trace) RCLCPP_WARN(node_->get_logger(), "Cannot open SLAM trace file");
-        else trace << "frame_id,stamp_ns,frame_gap,queue_ms,track_ms,total_ms,state\n";
+        else trace << "frame_id,stamp_ns,frame_gap,queue_ms,track_ms,total_ms,state,prepare_ms,publish_ms,release_ms\n";
     }
     uint64_t previous_frame_id = 0;
     bool have_previous_frame = false;
@@ -325,8 +332,29 @@ void SlamWorker::run()
         tryLookupTf();
 
         cv::Mat left_gray, right_gray;
-        cv::cvtColor(frame->left_raw,  left_gray,  cv::COLOR_BayerRG2GRAY);
-        cv::cvtColor(frame->right_raw, right_gray, cv::COLOR_BayerRG2GRAY);
+        try {
+            if (frame->gpu && frame->gpu->slam_left && frame->gpu->slam_right) {
+                if (!download_stream) {
+                    const auto status = cudaStreamCreateWithFlags(&download_stream, cudaStreamNonBlocking);
+                    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+                }
+                downloadGpuImage(*frame->gpu->slam_left, frame->gpu->ready, left_gray, download_stream);
+                downloadGpuImage(*frame->gpu->slam_right, frame->gpu->ready, right_gray, download_stream);
+            } else if (!frame->left_rgb.empty() && !frame->right_rgb.empty()) {
+                cv::cvtColor(frame->left_rgb, left_gray, cv::COLOR_RGB2GRAY);
+                cv::cvtColor(frame->right_rgb, right_gray, cv::COLOR_RGB2GRAY);
+            } else {
+                if (bayerFormat(frame->left_metadata.at("pixel_format")).bits != 8 ||
+                    bayerFormat(frame->right_metadata.at("pixel_format")).bits != 8)
+                    throw std::runtime_error("Packed Bayer requires processed SLAM input");
+                cv::cvtColor(frame->left_raw, left_gray, cv::COLOR_BayerRGGB2GRAY);
+                cv::cvtColor(frame->right_raw, right_gray, cv::COLOR_BayerRGGB2GRAY);
+            }
+        } catch (const std::exception &e) {
+            RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                "SLAM image conversion failed: %s", e.what());
+            continue;
+        }
 
 
         cv::Mat left_small, right_small;
@@ -402,19 +430,28 @@ void SlamWorker::run()
         if (pub_cloud_now && (tracking || !cfg_.ekf_pose_at)) {
             publishCloud(frame->stamp, map);
         }
-        metrics_.record(processing_start, frame->received_at);
+        const auto received_at = frame->received_at;
+        const auto frame_id = frame->frame_id;
+        const auto stamp_ns = frame->stamp.nanoseconds();
+        const auto publishing_finish = std::chrono::steady_clock::now();
+        frame.reset(); // Include storage reclamation in frame latency metrics.
+        const auto finish = std::chrono::steady_clock::now();
+        metrics_.record(processing_start, received_at);
         if (trace) {
             const auto ms = [](auto a, auto b) {
                 return std::chrono::duration<double, std::milli>(b-a).count();
             };
-            const auto gap = have_previous_frame && frame->frame_id >= previous_frame_id
-                ? frame->frame_id - previous_frame_id : 0;
-            trace << frame->frame_id << ',' << frame->stamp.nanoseconds() << ',' << gap << ','
-                  << ms(frame->received_at, processing_start) << ','
+            const auto gap = have_previous_frame && frame_id >= previous_frame_id
+                ? frame_id - previous_frame_id : 0;
+            trace << frame_id << ',' << stamp_ns << ',' << gap << ','
+                  << ms(received_at, processing_start) << ','
                   << ms(tracking_start, tracking_finish) << ','
-                  << ms(processing_start, std::chrono::steady_clock::now()) << ',' << state << '\n';
+                  << ms(processing_start, finish) << ',' << state << ','
+                  << ms(processing_start, tracking_start) << ','
+                  << ms(tracking_finish, publishing_finish) << ','
+                  << ms(publishing_finish, finish) << '\n';
         }
-        previous_frame_id = frame->frame_id;
+        previous_frame_id = frame_id;
         have_previous_frame = true;
     }
 }

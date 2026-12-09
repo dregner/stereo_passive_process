@@ -31,6 +31,7 @@ struct CameraConfig {
     bool        gain_auto{false};
     bool        balance_white_auto{true};
     bool        host_color_correction{false};
+    bool        derived_output_srgb{false};
     std::string color_profile_left;  ///< Calibration YAML; metadata only, never camera ISP commands.
     std::string color_profile_right;
     bool        trigger_mode{false};        ///< true = hardware trigger on Line3

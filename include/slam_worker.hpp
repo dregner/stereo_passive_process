@@ -36,7 +36,7 @@ namespace passive_stereo_capture
 
 /// Wraps ORB-SLAM3 stereo tracking in a dedicated thread.
 ///
-/// Input: StereoFrame::left_raw / right_raw (BayerRG8, converted directly to GRAY).
+/// Input: native GPU GRAY8, processed CPU RGB8, or legacy BayerRG8. Packed RAW is never interpreted as pixels.
 /// SLAM resizes using scale_factor (or keeps 1.0 if width <= 800) and applies grayscale CLAHE.
 class SlamWorker
 {

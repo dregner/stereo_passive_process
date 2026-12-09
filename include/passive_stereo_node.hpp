@@ -76,6 +76,7 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr raw_left_pub_, raw_right_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr metadata_left_pub_, metadata_right_pub_;
     bool color_correction_enabled_{false};
+    bool color_output_srgb_{false};
     cv::Matx33f color_ccm_left_{cv::Matx33f::eye()};
     cv::Matx33f color_ccm_right_{cv::Matx33f::eye()};
 
