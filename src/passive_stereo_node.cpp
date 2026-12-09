@@ -11,7 +11,7 @@
 #include <sstream>
 
 #include <opencv2/imgproc.hpp>
-#include "cuda_color_converter.hpp"
+#include "gpu_image_processor.hpp"
 #include "bayer_preview.hpp"
 #include "color_correction.hpp"
 #include "spinnaker_color_correction.hpp"
@@ -112,19 +112,7 @@ void PassiveStereoNode::declareParameters()
 
     // Disparity
     declare_parameter("disparity_backend", std::string("retinify"));
-    declare_parameter("stereo_min_disparity", 0);
-    declare_parameter("stereo_num_disparities", 128);
-    declare_parameter("stereo_block_size", 9);
-    declare_parameter("stereo_uniqueness_ratio", 10);
-    declare_parameter("stereo_speckle_window_size", 100);
-    declare_parameter("stereo_speckle_range", 2);
-    declare_parameter("stereo_disp12_max_diff", 1);
-    declare_parameter("stereo_pre_filter_cap", 31);
-    declare_parameter("stereo_texture_threshold", 10);
-    declare_parameter("stereo_cuda_p1", 10);
-    declare_parameter("stereo_cuda_p2", 120);
-    declare_parameter("opencv_reproject_on_gpu", false);
-    declare_parameter("color_conversion_backend", std::string("cpu"));
+    declare_parameter("color_conversion_backend", std::string("cuda"));
     declare_parameter("disparity_enabled",   true);
     declare_parameter("disp_publish_cloud", false);
     declare_parameter("depth_mode",          std::string("accurate"));
@@ -139,7 +127,6 @@ void PassiveStereoNode::declareParameters()
     declare_parameter("depth_process_hz", 10.0);
     declare_parameter("disparity_nice", 5);
     declare_parameter("slam_trace_path", std::string(""));
-    declare_parameter("disparity_rectify_on_cpu", false);
     declare_parameter("disparity_trace_path", std::string(""));
     declare_parameter("opencv_threads", 0);
     declare_parameter("disp_cloud_hz",       3.0);
@@ -183,8 +170,6 @@ void PassiveStereoNode::init()
     if (acquisition_mode != "legacy" && acquisition_mode != "raw_bayer")
         throw std::invalid_argument("acquisition_mode must be legacy or raw_bayer");
     raw_bayer_mode_ = acquisition_mode == "raw_bayer";
-    if (raw_bayer_mode_ && get_parameter("color_correction_enabled").as_bool())
-        throw std::invalid_argument("raw_bayer requires color_correction_enabled=false");
     color_correction_enabled_ = get_parameter("color_correction_enabled").as_bool();
     if (color_correction_enabled_) {
         const auto backend = get_parameter("color_correction_backend").as_string();
@@ -192,7 +177,7 @@ void PassiveStereoNode::init()
             throw std::invalid_argument("color_correction_backend must be spinnaker or opencv");
         color_ccm_left_ = colorCorrectionMatrix(get_parameter("color_ccm_left").as_double_array());
         color_ccm_right_ = colorCorrectionMatrix(get_parameter("color_ccm_right").as_double_array());
-        RCLCPP_INFO(get_logger(), "Host RGB color correction enabled: %s (separate left/right CCMs)", backend.c_str());
+        RCLCPP_INFO(get_logger(), "RGB color matrices enabled (CPU backend=%s; CUDA uses fused per-camera matrices)", backend.c_str());
     }
 
     const auto trigger_generator = get_parameter("trigger_generator").as_string();
@@ -208,12 +193,11 @@ void PassiveStereoNode::init()
             get_parameter("pwm_duty_cycle_percent").as_double());
     }
     const auto color_backend = get_parameter("color_conversion_backend").as_string();
-    if (!raw_bayer_mode_ && color_backend != "cpu" && color_backend != "cuda")
+    if (get_parameter("disparity_backend").as_string() != "retinify")
+        throw std::invalid_argument("Only disparity_backend=retinify is supported");
+    if (color_backend != "cpu" && color_backend != "cuda")
         throw std::invalid_argument("color_conversion_backend must be cpu or cuda");
-#ifndef PASSIVE_HAVE_OPENCV_CUDA
-    if (!raw_bayer_mode_ && (color_backend == "cuda" || get_parameter("opencv_reproject_on_gpu").as_bool()))
-        throw std::invalid_argument("CUDA processing requires an OpenCV build with CUDA modules");
-#endif
+
     const int cv_threads = get_parameter("opencv_threads").as_int();
     if (cv_threads > 0) cv::setNumThreads(cv_threads);
     const std::string ns = get_parameter("namespace").as_string();
@@ -226,7 +210,7 @@ void PassiveStereoNode::init()
     best_effort_qos.reliability(RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT);
 
     // ── Calibration ───────────────────────────────────────────────────────────
-    if (!raw_bayer_mode_) {
+    if (!raw_bayer_mode_ || get_parameter("disparity_enabled").as_bool()) {
         std::string calib_file = get_parameter("calibration_file").as_string();
         if (calib_file.empty()) {
             throw std::runtime_error("passive_stereo_node: 'calibration_file' parameter must be set!");
@@ -239,7 +223,7 @@ void PassiveStereoNode::init()
 
     // ── Feature flags ──────────────────────────────────────────────────────────
     slam_enabled_    = !raw_bayer_mode_ && get_parameter("slam_enabled").as_bool();
-    disp_enabled_    = !raw_bayer_mode_ && get_parameter("disparity_enabled").as_bool();
+    disp_enabled_    = get_parameter("disparity_enabled").as_bool();
     prev_enabled_    = get_parameter("preview_enabled").as_bool();
     trigger_enabled_ = get_parameter("trigger_mode").as_bool();
 
@@ -325,18 +309,6 @@ void PassiveStereoNode::init()
 
         DisparityWorker::Config disp_cfg;
         disp_cfg.backend = get_parameter("disparity_backend").as_string();
-        disp_cfg.stereo.min_disparity = get_parameter("stereo_min_disparity").as_int();
-        disp_cfg.stereo.num_disparities = get_parameter("stereo_num_disparities").as_int();
-        disp_cfg.stereo.block_size = get_parameter("stereo_block_size").as_int();
-        disp_cfg.stereo.uniqueness_ratio = get_parameter("stereo_uniqueness_ratio").as_int();
-        disp_cfg.stereo.speckle_window_size = get_parameter("stereo_speckle_window_size").as_int();
-        disp_cfg.stereo.speckle_range = get_parameter("stereo_speckle_range").as_int();
-        disp_cfg.stereo.disp12_max_diff = get_parameter("stereo_disp12_max_diff").as_int();
-        disp_cfg.stereo.pre_filter_cap = get_parameter("stereo_pre_filter_cap").as_int();
-        disp_cfg.stereo.texture_threshold = get_parameter("stereo_texture_threshold").as_int();
-        disp_cfg.stereo.cuda_p1 = get_parameter("stereo_cuda_p1").as_int();
-        disp_cfg.stereo.cuda_p2 = get_parameter("stereo_cuda_p2").as_int();
-        disp_cfg.reproject_on_gpu = get_parameter("opencv_reproject_on_gpu").as_bool();
         disp_cfg.depth_mode          = get_parameter("depth_mode").as_string();
         disp_cfg.max_dist            = get_parameter("max_dist").as_double();
         disp_cfg.sampling_factor     = get_parameter("sampling_factor").as_double();
@@ -359,7 +331,6 @@ void PassiveStereoNode::init()
         disp_cfg.nice = get_parameter("disparity_nice").as_int();
         if (disp_cfg.nice < 0 || disp_cfg.nice > 19)
             throw std::invalid_argument("disparity_nice must be in [0, 19]");
-        disp_cfg.rectify_on_cpu = get_parameter("disparity_rectify_on_cpu").as_bool();
         disp_cfg.trace_path = get_parameter("disparity_trace_path").as_string();
         if (!std::isfinite(disp_cfg.process_hz) || disp_cfg.process_hz < 0)
             throw std::invalid_argument("Depth processing rate must be finite and nonnegative");
@@ -389,7 +360,7 @@ void PassiveStereoNode::init()
         prev_cfg.max_fps        = get_parameter("preview_fps").as_double();
         prev_cfg.clahe_clip     = clahe_clip_val;
         prev_cfg.clahe_tiles    = clahe_tiles_val;
-        prev_cfg.clahe_enabled  = enable_clahe_val;
+        prev_cfg.clahe_enabled  = enable_clahe_val; // GPU frames are already enhanced; worker skips CPU CLAHE.
 
         prev_worker_ = std::make_unique<PreviewWorker>(pub_left, pub_right, prev_cfg);
         prev_worker_->start();
@@ -398,7 +369,7 @@ void PassiveStereoNode::init()
     }
 
     if (raw_bayer_mode_) {
-        RCLCPP_INFO(get_logger(), "raw_bayer: raw bytes preserved; SLAM/depth bypassed; preview controlled by preview_enabled");
+        RCLCPP_INFO(get_logger(), "raw_bayer: snapshot bytes preserved; SLAM bypassed; GPU preview/Retinify follow their enable flags");
         raw_left_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("left/image_raw"), sensor_qos);
         raw_right_pub_ = create_publisher<sensor_msgs::msg::Image>(mk("right/image_raw"), sensor_qos);
         metadata_left_pub_ = create_publisher<std_msgs::msg::String>(mk("left/raw_metadata"), sensor_qos);
@@ -582,19 +553,33 @@ void PassiveStereoNode::preprocessThread()
 {
     // The stream and buffers belong only to the color worker. SLAM still receives
     // raw Bayer frames first and never waits for GPU color conversion.
-    CudaColorConverter cuda_color;
+    std::unique_ptr<GpuImageProcessor> gpu_processor;
+    GpuProcessingConfig gpu_config;
+    RateLimiter gpu_depth_limiter, gpu_preview_limiter;
     Spinnaker::ImageProcessor preview_processor;
     const bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
-    const bool sdk_ccm = color_correction_enabled_ &&
+    const bool sdk_ccm = !use_cuda && color_correction_enabled_ &&
         get_parameter("color_correction_backend").as_string() == "spinnaker";
     Spinnaker::CCMSettings left_settings, right_settings;
     try {
+        if (use_cuda) {
+            auto &config = gpu_config;
+            config.color_correction = color_correction_enabled_;
+            config.ccm_left = color_ccm_left_; config.ccm_right = color_ccm_right_;
+            config.clahe = get_parameter("enable_clahe").as_bool();
+            config.clahe_clip = get_parameter("clahe_clip_limit").as_double();
+            config.clahe_tiles = get_parameter("clahe_tile_size").as_int();
+            config.depth_width = get_parameter("depth_width").as_int();
+            config.depth_height = get_parameter("depth_height").as_int();
+            config.preview_width = get_parameter("preview_width").as_int();
+            config.preview_height = get_parameter("preview_height").as_int();
+        }
         if (sdk_ccm) {
             left_settings = spinnakerCcmSettings(get_parameter("color_ccm_left").as_double_array());
             right_settings = spinnakerCcmSettings(get_parameter("color_ccm_right").as_double_array());
         }
     } catch (const std::exception & e) {
-        RCLCPP_ERROR(get_logger(), "Spinnaker CCM initialization failed: %s", e.what());
+        RCLCPP_ERROR(get_logger(), "Image processing initialization failed: %s", e.what());
         rclcpp::shutdown();
         return;
     }
@@ -633,29 +618,41 @@ void PassiveStereoNode::preprocessThread()
             } catch (const std::exception & e) {
                 RCLCPP_WARN(get_logger(), "Raw publish failed: %s", e.what());
             }
-            if (!prev_worker_ || !prev_worker_->hasSubscribers()) continue;
         }
         // Separate frame metadata prevents races with the already running SLAM worker.
         auto color_frame = std::make_shared<StereoFrame>(*raw_frame);
-        if (raw_bayer_mode_) {
+        if (use_cuda) {
+            const double stamp = raw_frame->stamp.seconds();
+            const double depth_hz = get_parameter("depth_process_hz").as_double();
+            const double preview_hz = get_parameter("preview_fps").as_double();
+            const bool depth = disp_worker_ && disp_worker_->hasSubscribers() &&
+                (depth_hz <= 0 || gpu_depth_limiter.ready(stamp,depth_hz));
+            const bool preview = prev_worker_ && prev_worker_->hasSubscribers() &&
+                (preview_hz <= 0 || gpu_preview_limiter.ready(stamp,preview_hz));
+            if (!depth && !preview) continue;
             try {
-                color_frame->left_rgb = bayerPreview(raw_frame->left_raw, raw_frame->left_metadata, preview_processor);
-                color_frame->right_rgb = bayerPreview(raw_frame->right_raw, raw_frame->right_metadata, preview_processor);
-            } catch (const std::exception & e) {
-                RCLCPP_ERROR(get_logger(), "Packed Bayer preview failed: %s", e.what());
-                continue;
+                if (!gpu_processor) gpu_processor = std::make_unique<GpuImageProcessor>(gpu_config);
+                color_frame->gpu = gpu_processor->process(raw_frame->left_raw,raw_frame->left_metadata,
+                    raw_frame->right_raw,raw_frame->right_metadata,depth,preview);
+                if (depth) disp_worker_->push(color_frame);
+                if (preview) prev_worker_->push(color_frame);
+            } catch (const std::exception &e) {
+                RCLCPP_ERROR(get_logger(), "CUDA preprocessing failed: %s",e.what());
+                rclcpp::shutdown(); return;
             }
-        } else if (use_cuda) {
-            try { cuda_color.convertPair(raw_frame->left_raw, raw_frame->right_raw,
-                color_frame->left_rgb, color_frame->right_rgb); }
-            catch (const std::exception & e) {
-                RCLCPP_ERROR(get_logger(), "CUDA color conversion failed: %s", e.what());
-                rclcpp::shutdown();
-                return;
+            continue;
+        } else if (raw_bayer_mode_) {
+            try {
+                const auto left_bgr=bayerPreview(raw_frame->left_raw,raw_frame->left_metadata,preview_processor);
+                const auto right_bgr=bayerPreview(raw_frame->right_raw,raw_frame->right_metadata,preview_processor);
+                cv::cvtColor(left_bgr,color_frame->left_rgb,cv::COLOR_BGR2RGB);
+                cv::cvtColor(right_bgr,color_frame->right_rgb,cv::COLOR_BGR2RGB);
+            } catch (const std::exception &e) {
+                RCLCPP_ERROR(get_logger(), "CPU Bayer conversion failed: %s",e.what());continue;
             }
         } else {
-            cv::cvtColor(raw_frame->left_raw, color_frame->left_rgb, cv::COLOR_BayerRG2RGB);
-            cv::cvtColor(raw_frame->right_raw, color_frame->right_rgb, cv::COLOR_BayerRG2RGB);
+            cv::cvtColor(raw_frame->left_raw, color_frame->left_rgb, cv::COLOR_BayerRGGB2RGB);
+            cv::cvtColor(raw_frame->right_raw, color_frame->right_rgb, cv::COLOR_BayerRGGB2RGB);
         }
         if (color_correction_enabled_) {
             try {

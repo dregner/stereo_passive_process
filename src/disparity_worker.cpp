@@ -1,4 +1,5 @@
 #include "disparity_worker.hpp"
+#include "gpu_image_processor.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,12 +27,11 @@ DisparityWorker::DisparityWorker(
   cfg_(cfg),
   calib_(calib)
 {
-    if (cfg_.backend != "retinify") {
-        if (!calib_.isLoaded() || std::abs(calib_.P2().at<double>(0, 3)) < 1e-12 ||
-            std::abs(calib_.P2().at<double>(1, 3)) > 1e-12)
-            throw std::invalid_argument("Conventional stereo requires loaded horizontal stereo calibration");
-        conventional_ = std::make_unique<ConventionalStereo>(cfg_.backend, cfg_.stereo);
-    }
+    if (cfg_.backend != "retinify")
+        throw std::invalid_argument("Only the retinify disparity backend is supported");
+    if (!calib_.isLoaded()) throw std::invalid_argument("Retinify needs loaded calibration");
+    if (cfg_.depth_mode != "fast" && cfg_.depth_mode != "balanced" && cfg_.depth_mode != "accurate")
+        throw std::invalid_argument("depth_mode must be fast, balanced or accurate");
 }
 
 DisparityWorker::~DisparityWorker()
@@ -93,20 +93,6 @@ bool DisparityWorker::initPipeline(uint32_t W, uint32_t H)
     calib.rightDistortion = calib_.toRetinifyDistortion(calib_.rightDistortions());
     calib.rotation = calib_.rot();
     calib.translation = calib_.trans();
-
-    if (cfg_.rectify_on_cpu) {
-        // Inputs were already rectified by OpenCV. Preserve those intrinsics;
-        // zero distortion and identity rotation prevent a second geometric warp.
-        const auto & P1 = calib_.P1();
-        const auto & P2 = calib_.P2();
-        calib.leftIntrinsics = {P1.at<double>(0,0)*sx, P1.at<double>(1,1)*sy,
-            (P1.at<double>(0,2)+0.5)*sx-0.5, (P1.at<double>(1,2)+0.5)*sy-0.5};
-        calib.rightIntrinsics = {P2.at<double>(0,0)*sx, P2.at<double>(1,1)*sy,
-            (P2.at<double>(0,2)+0.5)*sx-0.5, (P2.at<double>(1,2)+0.5)*sy-0.5};
-        calib.leftDistortion = {}; calib.rightDistortion = {};
-        calib.rotation = retinify::Identity();
-        calib.translation = {P2.at<double>(0,3)/P2.at<double>(0,0), 0, 0};
-    }
 
     auto status = pipeline_.Initialize(W, H, retinify::PixelFormat::RGB8, mode, calib);
     if (!status.IsOK()) {
@@ -209,7 +195,7 @@ size_t DisparityWorker::compactCloud(
                 }
             }
 
-            uint8_t r = img_row[u*3+2], g = img_row[u*3+1], b = img_row[u*3+0]; // BGR format
+            uint8_t r = img_row[u*3+0], g = img_row[u*3+1], b = img_row[u*3+2]; // RGB8 contract
             uint32_t rgb = (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
 
             if (with_conf) {
@@ -257,71 +243,58 @@ void DisparityWorker::run()
         const bool pub_img_now = has_img_sub && image_limiter_.ready(stamp_sec, cfg_.image_hz);
         if (!pub_cloud_now && !pub_img_now) continue;
         const auto processing_start = std::chrono::steady_clock::now();
-        cv::Mat input_left, input_right;
-        if (conventional_ || cfg_.rectify_on_cpu) {
-            // Rectification maps use calibration dimensions, including with camera binning.
-            cv::Mat native_left = frame->left_rgb, native_right = frame->right_rgb;
-            const cv::Size native_size(calib_.width(), calib_.height());
-            if (native_left.size() != native_size) {
-                cv::resize(frame->left_rgb, native_left, native_size);
-                cv::resize(frame->right_rgb, native_right, native_size);
-            }
-            calib_.rectify(native_left, native_right, input_left, input_right);
-        } else {
-            input_left = frame->left_rgb;
-            input_right = frame->right_rgb;
-        }
-        if (cfg_.width > 0 && cfg_.height > 0 &&
-            (input_left.cols != cfg_.width || input_left.rows != cfg_.height)) {
-            const auto interpolation = cfg_.width < input_left.cols && cfg_.height < input_left.rows
-                ? cv::INTER_AREA : cv::INTER_LINEAR;
-            cv::resize(input_left, input_left, cv::Size(cfg_.width, cfg_.height), 0, 0, interpolation);
-            cv::resize(input_right, input_right, cv::Size(cfg_.width, cfg_.height), 0, 0, interpolation);
-        }
-        uint32_t W = static_cast<uint32_t>(input_left.cols);
-        uint32_t H = static_cast<uint32_t>(input_left.rows);
-
-        if (!conventional_ && (!pipeline_init_ || pipeline_W_ != W || pipeline_H_ != H)) {
-            if (!initPipeline(W, H)) {
-                std::cerr << "[DisparityWorker] Failed to initialize Retinify pipeline for "
-                          << W << "x" << H << "!\n";
-                continue;
-            }
-        }
-
         cv::Mat left_rgb, right_rgb;
-        if (cfg_.clahe_enabled) {
-            left_rgb  = applyClaheRGB(input_left, clahe_);
-            right_rgb = applyClaheRGB(input_right, clahe_);
-        } else {
-            left_rgb  = input_left;
-            right_rgb = input_right;
-        }
-
-        const auto prepared = std::chrono::steady_clock::now();
-        if (conventional_) {
-            try {
-                conventional_->compute(left_rgb, right_rgb, conventional_disp_);
-            } catch (const std::exception & e) {
-                std::cerr << "[DisparityWorker] " << e.what() << std::endl;
+        const bool device_input = frame->gpu && frame->gpu->left && frame->gpu->right;
+        uint32_t W, H;
+        if (device_input) {
+            W = frame->gpu->left->width; H = frame->gpu->left->height;
+            if (frame->gpu->right->width != static_cast<int>(W) || frame->gpu->right->height != static_cast<int>(H)) {
+                RCLCPP_ERROR(rclcpp::get_logger("DisparityWorker"), "GPU stereo geometry mismatch");
                 continue;
             }
         } else {
-            auto status = pipeline_.Execute(
-                left_rgb.ptr<uint8_t>(), left_rgb.step[0],
-                right_rgb.ptr<uint8_t>(), right_rgb.step[0]);
-            if (!status.IsOK()) continue;
+            // CPU compatibility input still uses the same Retinify matcher.
+            left_rgb = frame->left_rgb; right_rgb = frame->right_rgb;
+            if (left_rgb.empty() || right_rgb.empty()) continue;
+            if (cfg_.width > 0 && cfg_.height > 0 && left_rgb.size() != cv::Size(cfg_.width,cfg_.height)) {
+                cv::resize(left_rgb,left_rgb,cv::Size(cfg_.width,cfg_.height),0,0,cv::INTER_AREA);
+                cv::resize(right_rgb,right_rgb,cv::Size(cfg_.width,cfg_.height),0,0,cv::INTER_AREA);
+            }
+            if (cfg_.clahe_enabled) { left_rgb=applyClaheRGB(left_rgb,clahe_);right_rgb=applyClaheRGB(right_rgb,clahe_); }
+            W=left_rgb.cols; H=left_rgb.rows;
         }
-
+        if (!pipeline_init_ || pipeline_W_ != W || pipeline_H_ != H) {
+            if (!initPipeline(W,H)) continue;
+        }
+        const auto prepared = std::chrono::steady_clock::now();
+        retinify::Status status;
+        if (device_input) {
+            status = pipeline_.ExecuteDevice(frame->gpu->left->data,frame->gpu->left->pitch,
+                frame->gpu->right->data,frame->gpu->right->pitch,frame->gpu->ready);
+        } else {
+            status = pipeline_.Execute(left_rgb.ptr<uint8_t>(),left_rgb.step,
+                                       right_rgb.ptr<uint8_t>(),right_rgb.step);
+        }
+        // Drain both device and host inputs, including partial/error submissions,
+        // before releasing their storage. No image download is performed here.
+        const auto completion = pipeline_.Synchronize();
+        if (!completion.IsOK()) {
+            RCLCPP_ERROR(rclcpp::get_logger("DisparityWorker"), "Retinify execution failed during synchronization");
+            continue;
+        }
+        if (!status.IsOK()) {
+            RCLCPP_ERROR(rclcpp::get_logger("DisparityWorker"), "Retinify Execute failed: %d",static_cast<int>(status.Code()));
+            continue;
+        }
         const auto executed = std::chrono::steady_clock::now();
         size_t cloud_points = 0;
         processed_frames_++;
         metrics_.record(processing_start, frame->received_at);
 
         // Retrieve disparity if needed for pointcloud confidence gating OR for image publishing
-        float * disp_ptr = conventional_ ? conventional_disp_.ptr<float>() : h_pinned_disp_ ? h_pinned_disp_ : cpu_disp_buf_.data();
-        bool disp_retrieved = static_cast<bool>(conventional_);
-        if (!conventional_ && (pub_img_now || (pub_cloud_now && cfg_.publish_confidence))) {
+        float * disp_ptr = h_pinned_disp_ ? h_pinned_disp_ : cpu_disp_buf_.data();
+        bool disp_retrieved = false;
+        if (pub_img_now || (pub_cloud_now && cfg_.publish_confidence)) {
             auto disp_status = pipeline_.RetrieveDisparity(disp_ptr, W * sizeof(float));
             disp_retrieved = disp_status.IsOK();
         }
@@ -329,19 +302,10 @@ void DisparityWorker::run()
         // 1. Lightweight Disparity Image Visualizer (Colormap Jet)
         if (pub_img_now && disp_retrieved) {
             cv::Mat disp_colored(static_cast<size_t>(H), static_cast<size_t>(W), CV_8UC3);
-            bool colorized = false;
-            if (conventional_) {
-                cv::Mat normalized;
-                conventional_disp_.convertTo(normalized, CV_8U, 255.0 / cfg_.stereo.num_disparities,
-                    -255.0 * cfg_.stereo.min_disparity / cfg_.stereo.num_disparities);
-                cv::applyColorMap(normalized, disp_colored, cv::COLORMAP_JET);
-                disp_colored.setTo(cv::Scalar::all(0), conventional_disp_ != conventional_disp_);
-                colorized = true;
-            } else {
-                auto col_status = retinify::ColorizeDisparity(disp_ptr, W*sizeof(float), disp_colored.ptr<uint8_t>(), disp_colored.step[0], W, H, 256.0f);
-                colorized = col_status.IsOK();
-                if (colorized) cv::cvtColor(disp_colored, disp_colored, cv::COLOR_RGB2BGR);
-            }
+            const auto col_status = retinify::ColorizeDisparity(disp_ptr,W*sizeof(float),
+                disp_colored.ptr<uint8_t>(),disp_colored.step[0],W,H,256.0f);
+            const bool colorized = col_status.IsOK();
+            if (colorized) cv::cvtColor(disp_colored,disp_colored,cv::COLOR_RGB2BGR);
             if (colorized) {
                 cv::imencode(".jpg", disp_colored, disp_jpeg_buf_, {cv::IMWRITE_JPEG_QUALITY, 20});
 
@@ -355,40 +319,14 @@ void DisparityWorker::run()
         }
 
         // 2. Heavy Dense PointCloud2 (only computed when someone is subscribed and throttled)
-        if (pub_cloud_now && (conventional_ || h_pinned_xyz_)) {
-            const float * xyz_ptr = h_pinned_xyz_;
-            if (conventional_) {
-                try {
-                conventional_->reproject(conventional_disp_, conventional_xyz_,
-                    ConventionalStereo::scaledQ(calib_.Q(), cv::Size(calib_.width(), calib_.height()),
-                        input_left.size()), conventional_->isCuda() || cfg_.reproject_on_gpu);
-                } catch (const std::exception & e) {
-                    std::cerr << "[DisparityWorker] Reprojection failed: " << e.what() << std::endl;
-                    continue;
-                }
-                xyz_ptr = conventional_xyz_.ptr<float>();
-            } else {
-                auto pc_status = pipeline_.RetrievePointCloud(
-                    h_pinned_xyz_, static_cast<size_t>(W) * 3 * sizeof(float));
-                if (!pc_status.IsOK()) {
-                    std::cerr << "[DisparityWorker] RetrievePointCloud failed: code "
-                              << static_cast<int>(pc_status.Code()) << std::endl;
-                    continue;
-                }
-            }
-            uint8_t * color_ptr;
-            std::size_t color_stride;
-            if(!conventional_){
-                color_ptr = rect_left_rgb_.ptr<uint8_t>();
-                color_stride = rect_left_rgb_.step[0];
-                auto rect_status = pipeline_.RetrieveRectifiedLeftImage(color_ptr, color_stride);
-                if (!rect_status.IsOK()) {
-                    // Unrectified color would not align with rectified XYZ.
-                    continue;
-                }
-            }
-            else{ color_ptr = input_left.ptr<uint8_t>(); color_stride = input_left.step[0];}
-
+        if (pub_cloud_now && h_pinned_xyz_) {
+            const auto pc_status = pipeline_.RetrievePointCloud(h_pinned_xyz_,static_cast<size_t>(W)*3*sizeof(float));
+            if (!pc_status.IsOK()) continue;
+            const float *xyz_ptr = h_pinned_xyz_;
+            uint8_t *color_ptr=rect_left_rgb_.ptr<uint8_t>();
+            const size_t color_stride=rect_left_rgb_.step;
+            const auto rect_status=pipeline_.RetrieveRectifiedLeftImage(color_ptr,color_stride);
+            if (!rect_status.IsOK()) continue;
 
             float  sampling = static_cast<float>(std::clamp(cfg_.sampling_factor, 0.01, 1.0));
             int    step_px  = std::max(1, static_cast<int>(1.f / sampling));

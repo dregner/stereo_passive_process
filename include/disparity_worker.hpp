@@ -14,7 +14,6 @@
 #include <cuda_runtime.h>
 #include <retinify/retinify.hpp>
 #include "clahe_processor.hpp"
-#include "conventional_stereo.hpp"
 #include "stereo_frame.hpp"
 #include "bounded_queue.hpp"
 #include "queued_publisher.hpp"
@@ -25,7 +24,7 @@
 namespace passive_stereo_capture
 {
 
-/// Runs Retinify GPU or conventional OpenCV CPU stereo in a dedicated thread.
+/// Runs Retinify GPU stereo in a dedicated thread.
 /// Input: RGB8 stereo pair (left/right).
 /// Output: dense coloured PointCloud2 and/or compressed disparity visualizer.
 class DisparityWorker
@@ -33,7 +32,6 @@ class DisparityWorker
 public:
     struct Config {
         std::string backend{"retinify"};
-        ConventionalStereo::Config stereo;
         std::string depth_mode{"accurate"};   ///< "fast" | "balanced" | "accurate"
         double max_dist{15.0};                 ///< metres; 0 = no limit
         double sampling_factor{1.0};           ///< point cloud decimation (0-1]
@@ -52,8 +50,6 @@ public:
         size_t cloud_max_points{40000};  ///< 0 = no point budget
         double process_hz{10.0};   ///< 0 = every available pair; positive = bound inference work
         int nice{5};              ///< Linux CPU scheduling niceness for background depth work
-        bool reproject_on_gpu{false}; ///< Also allow CPU matchers to reproject on CUDA
-        bool rectify_on_cpu{false}; ///< Retinify: optional OpenCV rectification before inference
         std::string trace_path;   ///< Optional per-frame CSV profiling
         double image_hz{10.0};     ///< Max frequency to publish disparity visualization
     };
@@ -73,6 +69,9 @@ public:
     void start();
     void stop();
 
+    bool hasSubscribers() const {
+        return pub_cloud_.hasSubscribers() || (pub_disp_img_ && pub_disp_img_->get_subscription_count() > 0);
+    }
     uint64_t processedFrames() const { return processed_frames_.load(); }
 
     uint64_t publishedClouds() const { return pub_cloud_.published(); }
@@ -107,8 +106,6 @@ private:
     StereoCalib        calib_;
     cv::Ptr<cv::CLAHE> clahe_{cv::createCLAHE(cfg_.clahe_clip, cv::Size(cfg_.clahe_tiles, cfg_.clahe_tiles))};
 
-    std::unique_ptr<ConventionalStereo> conventional_;
-    cv::Mat conventional_disp_, conventional_xyz_;
     retinify::Pipeline pipeline_;
     bool               pipeline_init_{false};
     uint32_t           pipeline_W_{0};  // cached pipeline width — detect resolution changes

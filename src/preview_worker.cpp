@@ -1,4 +1,5 @@
 #include "preview_worker.hpp"
+#include "gpu_image_processor.hpp"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -54,14 +55,15 @@ void PreviewWorker::encodeAndPublish(
     }
 
     cv::Mat bgr;
-    if (cfg_.clahe_enabled) {
+    if (cfg_.clahe_enabled && !gpu_input_) {
         bgr = applyClaheRGB(resized, clahe_);
     } else {
-        // cv::cvtColor(resized, bgr, cv::COLOR_RGB2BGR);
-        bgr = resized;  // No color conversion needed to show in foxglove, which expects RGB images.
+        bgr = resized;
     }
 
-    cv::imencode(".jpg", bgr, buf, {cv::IMWRITE_JPEG_QUALITY, cfg_.jpeg_quality});
+    cv::Mat encoded_bgr;
+    cv::cvtColor(bgr,encoded_bgr,cv::COLOR_RGB2BGR);
+    cv::imencode(".jpg", encoded_bgr, buf, {cv::IMWRITE_JPEG_QUALITY, cfg_.jpeg_quality});
 
     sensor_msgs::msg::CompressedImage msg;
     msg.header.stamp    = stamp;
@@ -73,6 +75,7 @@ void PreviewWorker::encodeAndPublish(
 
 void PreviewWorker::run()
 {
+    cudaStream_t download_stream = nullptr;
     while (running_.load()) {
         StereoFramePtr frame;
         if (!queue_.pop(frame)) continue;
@@ -87,15 +90,27 @@ void PreviewWorker::run()
 
         if (cfg_.max_fps > 0.0 && !limiter_.ready(frame->stamp.seconds(), cfg_.max_fps)) continue;
 
-        if (has_left_sub) {
-            encodeAndPublish(frame->left_rgb,   pub_left_,  buf_left_,
-                            frame->stamp, "Passive/left_camera_link");
+        try {
+            gpu_input_ = static_cast<bool>(frame->gpu);
+            cv::Mat left=frame->left_rgb,right=frame->right_rgb;
+            if (gpu_input_) {
+                if (!download_stream) {
+                    const auto error=cudaStreamCreateWithFlags(&download_stream,cudaStreamNonBlocking);
+                    if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
+                }
+                if(has_left_sub && frame->gpu->preview_left)
+                    downloadGpuImage(*frame->gpu->preview_left,frame->gpu->ready,left,download_stream);
+                if(has_right_sub && frame->gpu->preview_right)
+                    downloadGpuImage(*frame->gpu->preview_right,frame->gpu->ready,right,download_stream);
+            }
+            if(has_left_sub)encodeAndPublish(left,pub_left_,buf_left_,frame->stamp,"Passive/left_camera_link");
+            if(has_right_sub)encodeAndPublish(right,pub_right_,buf_right_,frame->stamp,"Passive/right_camera_link");
+        } catch(const std::exception &e) {
+            RCLCPP_ERROR(rclcpp::get_logger("PreviewWorker"),"GPU preview download/encoding failed: %s",e.what());
         }
-        if (has_right_sub) {
-            encodeAndPublish(frame->right_rgb, pub_right_, buf_right_,
-                            frame->stamp, "Passive/right_camera_link");
-        }
+
     }
+    if(download_stream){cudaStreamSynchronize(download_stream);cudaStreamDestroy(download_stream);}
 }
 
 }  // namespace passive_stereo_capture

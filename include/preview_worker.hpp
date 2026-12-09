@@ -63,6 +63,7 @@ private:
     Publisher pub_left_;
     Publisher pub_right_;
     Config cfg_;
+    bool gpu_input_{false}; // Preview worker thread only.
 
     cv::Ptr<cv::CLAHE> clahe_{cv::createCLAHE(cfg_.clahe_clip, cv::Size(cfg_.clahe_tiles, cfg_.clahe_tiles))};
 

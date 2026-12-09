@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules)
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  add_compile_options(-Wall -Wextra -O3)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra> -O3)
 endif()
 
 # ---- ROS 2 packages -------------------------------------------------------
@@ -30,34 +30,33 @@ find_package(tf2_ros        REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 
 # ---- OpenCV ---------------------------------------------------------------
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d
-  OPTIONAL_COMPONENTS stereo cudaimgproc cudastereo cudaarithm)
-if(OpenCV_cudaimgproc_FOUND AND OpenCV_cudastereo_FOUND AND OpenCV_cudaarithm_FOUND)
-  add_compile_definitions(PASSIVE_HAVE_OPENCV_CUDA=1)
-  message(STATUS "OpenCV CUDA color conversion, StereoSGM and reprojection enabled")
-endif()
-if(NOT OpenCV_stereo_FOUND)
-  add_compile_definitions(PASSIVE_DISABLE_BINARY_STEREO=1)
-  message(STATUS "OpenCV contrib stereo unavailable: BM/SGBM and Retinify remain enabled")
-endif()
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d)
 
-# ---- CUDA -----------------------------------------------------------------
-include(CheckLanguage)
-check_language(CUDA)
-if(CMAKE_CUDA_COMPILER)
-  enable_language(CUDA)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-      set(CMAKE_CUDA_ARCHITECTURES 87 72)
-    else()
-      set(CMAKE_CUDA_ARCHITECTURES 75 80 86 87)
-    endif()
+# Native CUDA preprocessing does not require CUDA-enabled OpenCV.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+    set(CMAKE_CUDA_ARCHITECTURES 87)
+  else()
+    set(CMAKE_CUDA_ARCHITECTURES 89)
   endif()
-  message(STATUS "CUDA enabled, archs: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
+enable_language(CUDA)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+find_package(CUDAToolkit REQUIRED)
 
 # ---- Retinify (GPU stereo depth) ------------------------------------------
 find_package(retinify REQUIRED)
+include(CheckCXXSourceCompiles)
+unset(RETINIFY_HAS_DEVICE_INPUT CACHE)
+set(CMAKE_REQUIRED_LIBRARIES retinify::retinify)
+check_cxx_source_compiles("#include <retinify/retinify.hpp>
+int main() { retinify::Pipeline p; auto s=p.ExecuteDevice(nullptr,0,nullptr,0,nullptr); auto done=p.Synchronize(); return s.IsOK() && done.IsOK(); }"
+  RETINIFY_HAS_DEVICE_INPUT)
+unset(CMAKE_REQUIRED_LIBRARIES)
+if(NOT RETINIFY_HAS_DEVICE_INPUT)
+  message(FATAL_ERROR "Retinify lacks ExecuteDevice/Synchronize. Build the device-input Retinify source and set retinify_DIR to that installation.")
+endif()
 
 # ---- Spinnaker SDK --------------------------------------------------------
 if(NOT DEFINED SPINNAKER_ROOT)
@@ -128,6 +127,7 @@ endif()
 
 # ---- Sources --------------------------------------------------------------
 set(SOURCES
+  src/gpu_image_processor.cu
   src/stereo_calib.cpp
   src/gpio_trigger.cpp
   src/pwm_trigger.cpp
@@ -147,6 +147,9 @@ set(SOURCES
 add_library(passive_stereo_component SHARED ${SOURCES})
 target_include_directories(passive_stereo_component SYSTEM PUBLIC ${MAVLINK_INCLUDE_DIR})
 target_link_libraries(passive_stereo_component Threads::Threads)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(passive_stereo_component PRIVATE -Wl,-z,now)
+endif()
 
 target_include_directories(passive_stereo_component
   PUBLIC
@@ -180,7 +183,7 @@ find_package(CUDAToolkit REQUIRED)
 target_link_libraries(passive_stereo_component
   Spinnaker::Spinnaker
   ORB_SLAM3::ORB_SLAM3
-  retinify
+  retinify::retinify
   CUDA::cudart
   ${GPIOD_LIBRARIES}
   ${OpenCV_LIBS}
@@ -195,6 +198,7 @@ target_link_libraries(passive_stereo_component
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 set(RPATH_DIRS
+  "$<TARGET_FILE_DIR:retinify::retinify>"
   "${ORB_SLAM3_ROOT}/lib"
   "${ORB_SLAM3_ROOT}/Thirdparty/DBoW2/lib"
   "${ORB_SLAM3_ROOT}/Thirdparty/g2o/lib"
@@ -223,5 +227,31 @@ install(TARGETS passive_stereo_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config  DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch  DESTINATION share/${PROJECT_NAME})
 
+
+option(PASSIVE_GPU_VALIDATION "Build preprocessing regression tests" OFF)
+if(PASSIVE_GPU_VALIDATION)
+  enable_testing()
+  add_executable(gpu_preprocessing_test validation/gpu_preprocessing_test.cpp src/gpu_image_processor.cu)
+  target_include_directories(gpu_preprocessing_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(gpu_preprocessing_test CUDA::cudart ${OpenCV_LIBS})
+  add_test(NAME gpu_preprocessing COMMAND gpu_preprocessing_test)
+  set_tests_properties(gpu_preprocessing PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(stereo_pairing_test validation/stereo_pairing_test.cpp)
+  target_include_directories(stereo_pairing_test PRIVATE include)
+  add_test(NAME stereo_pairing COMMAND stereo_pairing_test)
+  add_executable(retinify_device_input_test validation/retinify_device_input_test.cpp)
+  target_link_libraries(retinify_device_input_test retinify::retinify CUDA::cudart)
+  add_test(NAME retinify_device_input COMMAND retinify_device_input_test)
+  set_tests_properties(retinify_device_input PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(raw_bayer_test validation/raw_bayer_test.cpp src/raw_sensor_files.cpp src/raw_snapshot.cpp)
+  target_include_directories(raw_bayer_test PRIVATE include src ${OpenCV_INCLUDE_DIRS})
+  ament_target_dependencies(raw_bayer_test rclcpp sensor_msgs)
+  target_link_libraries(raw_bayer_test ${OpenCV_LIBS})
+  add_test(NAME raw_bayer_roundtrip COMMAND raw_bayer_test)
+  add_executable(packed_preview_test validation/packed_preview_test.cpp)
+  target_include_directories(packed_preview_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(packed_preview_test Spinnaker::Spinnaker ${OpenCV_LIBS})
+  add_test(NAME cpu_packed_preview COMMAND packed_preview_test)
+endif()
 
 ament_package()
