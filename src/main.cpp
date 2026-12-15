@@ -1,6 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <exception>
-#include "passive_stereo_node.hpp"
+#include "passive_stereo_capture/pipeline/passive_stereo_node.hpp"
 
 int main(int argc, char * argv[])
 {

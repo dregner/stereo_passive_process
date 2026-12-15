@@ -3,7 +3,6 @@ project(passive_stereo_capture CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules)
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra> -O3)
 endif()
@@ -128,24 +127,32 @@ endif()
 
 # ---- Sources --------------------------------------------------------------
 set(SOURCES
-  src/gpu_image_processor.cu
-  src/stereo_calib.cpp
-  src/gpio_trigger.cpp
-  src/pwm_trigger.cpp
-  src/camera_color_profile.cpp
-  src/spinnaker_grabber.cpp
-  src/slam_worker.cpp
-  src/mavlink_worker.cpp
-  src/mavlink_ekf.cpp
-  src/mavlink_transport.cpp
-  src/disparity_worker.cpp
-  src/preview_worker.cpp
-  src/raw_snapshot.cpp
-  src/raw_sensor_recorder.cpp
-  src/raw_sensor_files.cpp
-  src/passive_stereo_node.cpp
+  # Pipeline
+  src/pipeline/passive_stereo_node.cpp
+  src/pipeline/pipeline_parameters.cpp
+  src/pipeline/pipeline_processing.cpp
+  src/pipeline/pipeline_setup.cpp
+  # Capture
+  src/capture/gpio_trigger.cpp
+  src/capture/pwm_trigger.cpp
+  src/capture/spinnaker_grabber.cpp
+  # Processing
+  src/processing/camera_color_profile.cpp
+  src/processing/gpu_image_processor.cu
+  src/processing/stereo_calib.cpp
+  # Workers
+  src/workers/disparity_worker.cpp
+  src/workers/preview_worker.cpp
+  src/workers/slam_worker.cpp
+  # Recording
+  src/recording/raw_sensor_files.cpp
+  src/recording/raw_sensor_recorder.cpp
+  src/recording/raw_snapshot.cpp
+  # Mavlink
+  src/mavlink/mavlink_ekf.cpp
+  src/mavlink/mavlink_transport.cpp
+  src/mavlink/mavlink_worker.cpp
 )
-
 add_library(passive_stereo_component SHARED ${SOURCES})
 target_include_directories(passive_stereo_component SYSTEM PUBLIC ${MAVLINK_INCLUDE_DIR})
 target_link_libraries(passive_stereo_component Threads::Threads)
@@ -180,7 +187,6 @@ ament_target_dependencies(passive_stereo_component
   tf2_geometry_msgs
 )
 
-find_package(CUDAToolkit REQUIRED)
 
 target_link_libraries(passive_stereo_component
   Spinnaker::Spinnaker
