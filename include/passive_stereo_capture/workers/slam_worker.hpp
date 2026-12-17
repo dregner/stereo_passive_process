@@ -36,8 +36,8 @@ namespace passive_stereo_capture
 
 /// Wraps ORB-SLAM3 stereo tracking in a dedicated thread.
 ///
-/// Input: native GPU GRAY8, processed CPU RGB8, or legacy BayerRG8. Packed RAW is never interpreted as pixels.
-/// SLAM resizes using scale_factor (or keeps 1.0 if width <= 800) and applies grayscale CLAHE.
+/// Converts Bayer on CPU when no GPU grayscale input is available.
+/// SLAM resizes by scale_factor and optionally applies grayscale CLAHE before tracking.
 class SlamWorker
 {
 public:
@@ -56,6 +56,11 @@ public:
         double clahe_clip{2.0};
         int    clahe_tiles{8};
         bool   clahe_enabled{false};
+        bool   color_correction{false};
+        bool   output_srgb{false};
+        cv::Matx33f ccm_left{cv::Matx33f::eye()};
+        cv::Matx33f ccm_right{cv::Matx33f::eye()};
+        std::string profile_left_serial, profile_right_serial;
         std::function<void(VisionSample)> vision_sink;
         std::function<std::optional<Eigen::Isometry3d>(uint64_t)> ekf_pose_at;
         std::string trace_path; ///< Optional tracking timing/state CSV
@@ -85,6 +90,8 @@ public:
 
     int lastTrackingState() const { return last_tracking_state_.load(); }
     uint64_t processedFrames() const { return processed_frames_.load(); }
+    uint64_t receivedFrames() const { return received_frames_.load(); }
+    uint64_t inputErrors() const { return input_errors_.load(); }
 
     uint64_t droppedFrames() const { return queue_.dropped(); }
     uint64_t droppedClouds() const { return pub_cloud_.dropped(); }
@@ -140,6 +147,8 @@ private:
     std::atomic<bool> reset_requested_{false};
     std::atomic<int>  last_tracking_state_{-1};
     std::atomic<uint64_t> processed_frames_{0};
+    std::atomic<uint64_t> received_frames_{0};
+    std::atomic<uint64_t> input_errors_{0};
 
     cv::Ptr<cv::CLAHE> clahe_gray_{cv::createCLAHE(cfg_.clahe_clip, cv::Size(cfg_.clahe_tiles, cfg_.clahe_tiles))};
 

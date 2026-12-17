@@ -3,14 +3,13 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
-#include <limits>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include <opencv2/imgcodecs.hpp>
@@ -22,8 +21,6 @@ namespace
 {
 namespace fs = std::filesystem;
 using Field = sensor_msgs::msg::PointField;
-
-constexpr bool host_big_endian = std::endian::native == std::endian::big;
 
 std::string stampedStem(const builtin_interfaces::msg::Time & stamp)
 {
@@ -61,33 +58,23 @@ void writeColorPng(const fs::path & path, const cv::Mat & rgb)
     writePng(path, bgr);
 }
 
-template<class T>
-void writeValue(std::ostream & output, const uint8_t * data, bool swap_bytes)
+struct PlyType
 {
-    std::array<uint8_t, sizeof(T)> bytes;
-    std::copy_n(data, bytes.size(), bytes.begin());
-    if (swap_bytes)
-        std::reverse(bytes.begin(), bytes.end());
-    output << +std::bit_cast<T>(bytes);
-}
-
-struct FieldWriter
-{
+    const char * name;
     std::size_t size;
-    void (*write)(std::ostream &, const uint8_t *, bool);
 };
 
-FieldWriter fieldWriter(const Field & field)
+PlyType plyType(const Field & field)
 {
     switch (field.datatype) {
-        case Field::INT8: return {sizeof(int8_t), writeValue<int8_t>};
-        case Field::UINT8: return {sizeof(uint8_t), writeValue<uint8_t>};
-        case Field::INT16: return {sizeof(int16_t), writeValue<int16_t>};
-        case Field::UINT16: return {sizeof(uint16_t), writeValue<uint16_t>};
-        case Field::INT32: return {sizeof(int32_t), writeValue<int32_t>};
-        case Field::UINT32: return {sizeof(uint32_t), writeValue<uint32_t>};
-        case Field::FLOAT32: return {sizeof(float), writeValue<float>};
-        case Field::FLOAT64: return {sizeof(double), writeValue<double>};
+        case Field::INT8: return {"char", 1};
+        case Field::UINT8: return {"uchar", 1};
+        case Field::INT16: return {"short", 2};
+        case Field::UINT16: return {"ushort", 2};
+        case Field::INT32: return {"int", 4};
+        case Field::UINT32: return {"uint", 4};
+        case Field::FLOAT32: return {"float", 4};
+        case Field::FLOAT64: return {"double", 8};
         default: throw std::invalid_argument("Unsupported sonar field datatype: " + field.name);
     }
 }
@@ -189,49 +176,61 @@ void writeSonarCloud(const fs::path & directory, const sensor_msgs::msg::PointCl
         uint64_t{cloud.row_step} * cloud.height > cloud.data.size())
         throw std::invalid_argument("Invalid sonar dimensions, strides or data size");
 
-    std::vector<FieldWriter> writers;
-    writers.reserve(cloud.fields.size());
+    struct PlyProperty {
+        std::string name;
+        PlyType type;
+        std::size_t offset;
+    };
+    std::vector<PlyProperty> properties;
+    std::unordered_set<std::string> names;
     for (const auto & field : cloud.fields) {
-        const auto writer = fieldWriter(field);
-        if (field.count == 0 || uint64_t{field.offset} + uint64_t{field.count} * writer.size > cloud.point_step)
+        const auto type = plyType(field);
+        if (field.count == 0 || uint64_t{field.offset} + uint64_t{field.count} * type.size > cloud.point_step)
             throw std::invalid_argument("Invalid sonar field layout: " + field.name);
-        writers.push_back(writer);
+        if (field.name.empty() || std::any_of(field.name.begin(), field.name.end(), [](unsigned char c) {
+                return c <= ' ' || c >= 127;
+            }))
+            throw std::invalid_argument("Invalid PLY property name: " + field.name);
+        for (uint32_t element = 0; element < field.count; ++element) {
+            const auto name = field.count == 1 ? field.name : field.name + "_" + std::to_string(element);
+            if (!names.insert(name).second)
+                throw std::invalid_argument("Duplicate PLY property name: " + name);
+            properties.push_back({name, type, field.offset + element * type.size});
+        }
     }
 
-    const auto path = stampedPath(directory, cloud.header.stamp, ".txt");
+    const auto path = stampedPath(directory, cloud.header.stamp, ".ply");
     const auto temporary = temporaryPath(path);
     try {
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.imbue(std::locale::classic());
-        output.open(temporary);
-        output << std::setprecision(std::numeric_limits<double>::max_digits10)
-               << "# width=" << cloud.width << " height=" << cloud.height
-               << " frame_id=" << cloud.header.frame_id << '\n' << '#';
-        for (const auto & field : cloud.fields) {
-            for (uint32_t element = 0; element < field.count; ++element) {
-                output << ' ' << field.name;
-                if (field.count > 1)
-                    output << '[' << element << ']';
-            }
-        }
-        output << '\n';
+        output.open(temporary, std::ios::binary);
+        auto frame_id = cloud.header.frame_id;
+        std::replace_if(frame_id.begin(), frame_id.end(), [](unsigned char c) {
+            return c < ' ' || c >= 127;
+        }, ' ');
+        output << "ply\nformat binary_little_endian 1.0\n"
+               << "comment frame_id " << frame_id << '\n'
+               << "comment width " << cloud.width << " height " << cloud.height << '\n'
+               << "element vertex " << uint64_t{cloud.width} * cloud.height << '\n';
+        for (const auto & property : properties)
+            output << "property " << property.type.name << ' ' << property.name << '\n';
+        output << "end_header\n";
 
-        const bool swap_bytes = cloud.is_bigendian != host_big_endian;
+        std::array<char, 8> little_endian;
         for (uint32_t row = 0; row < cloud.height; ++row) {
             for (uint32_t col = 0; col < cloud.width; ++col) {
                 const auto * point = cloud.data.data() +
                     std::size_t{row} * cloud.row_step + std::size_t{col} * cloud.point_step;
-                for (std::size_t i = 0; i < writers.size(); ++i) {
-                    const auto & field = cloud.fields[i];
-                    const auto & writer = writers[i];
-                    for (uint32_t element = 0; element < field.count; ++element) {
-                        if (i != 0 || element != 0)
-                            output << ' ';
-                        writer.write(output, point + field.offset + element * writer.size, swap_bytes);
+                for (const auto & property : properties) {
+                    const auto * bytes = reinterpret_cast<const char *>(point + property.offset);
+                    if (cloud.is_bigendian) {
+                        std::reverse_copy(bytes, bytes + property.type.size, little_endian.begin());
+                        bytes = little_endian.data();
                     }
+                    output.write(bytes, property.type.size);
                 }
-                output << '\n';
             }
         }
         output.close();

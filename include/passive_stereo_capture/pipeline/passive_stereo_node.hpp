@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <thread>
@@ -17,6 +18,7 @@
 #include <std_srvs/srv/trigger.hpp>
 
 #include "passive_stereo_capture/capture/spinnaker_grabber.hpp"
+#include "passive_stereo_capture/processing/gpu_image_processor.hpp"
 #include "passive_stereo_capture/processing/stereo_calib.hpp"
 #include "passive_stereo_capture/workers/slam_worker.hpp"
 #include "passive_stereo_capture/mavlink/mavlink_worker.hpp"
@@ -103,8 +105,11 @@ private:
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr metadata_left_pub_, metadata_right_pub_;
     bool color_correction_enabled_{false};
     bool color_output_srgb_{false};
+    bool slam_output_srgb_{false};
+    bool slam_gpu_input_{false};
     cv::Matx33f color_ccm_left_{cv::Matx33f::eye()};
     cv::Matx33f color_ccm_right_{cv::Matx33f::eye()};
+    std::array<ShadowCameraProfile, 2> shadow_cameras_;
 
     // ── Preprocess queue ───────────────────────────────────────────────────────
     BoundedQueue<StereoFramePtr> preprocess_queue_{1, /*drop_oldest=*/true};

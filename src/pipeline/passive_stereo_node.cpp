@@ -80,6 +80,8 @@ void PassiveStereoNode::reportTimerCallback()
     if (slam_worker_) {
         ss << " | SlamFrames=" << slam_worker_->processedFrames()
            << " (State: " << slam_worker_->lastTrackingState() << ")"
+           << " inputs=" << slam_worker_->receivedFrames()
+           << " input_errors=" << slam_worker_->inputErrors()
            << " cloud_queue_dropped=" << slam_worker_->droppedClouds()
            << " path_queue_dropped=" << slam_worker_->droppedPaths()
            << " dropped=" << slam_worker_->droppedFrames()
@@ -122,10 +124,10 @@ void PassiveStereoNode::onStereoFrame(
         }
     }
 
-    // Legacy SLAM consumes Bayer8 directly; packed RAW SLAM follows preprocessing.
     if (raw_recorder_) raw_recorder_->push(frame);
-    if (slam_worker_ && !raw_bayer_mode_) slam_worker_->push(frame);
-    if (raw_bayer_mode_ || disp_worker_ || prev_worker_) preprocess_queue_.push(std::move(frame));
+    if (slam_worker_ && !slam_gpu_input_) slam_worker_->push(frame);
+    if (raw_bayer_mode_ || disp_worker_ || prev_worker_)
+        preprocess_queue_.push(std::move(frame));
 }
 
 void PassiveStereoNode::startMavlink(bool send_vision, bool align_to_ekf)
@@ -215,8 +217,10 @@ void PassiveStereoNode::onSaveRawImages(
         } else if (raw_bayer_mode_) {
             writeStereoPair(directory, *frame);
         } else {
-            raw_snapshot_writer_->save(frame->left_raw, frame->right_raw,
-                frame->left_metadata, frame->right_metadata);
+            StereoFrame snapshot = *frame;
+            processSnapshotColor(snapshot);
+            raw_snapshot_writer_->save(snapshot.left_raw, snapshot.right_raw,
+                snapshot.left_metadata, snapshot.right_metadata, snapshot.left_rgb, snapshot.right_rgb);
         }
         if (!sonar) {
             res->success = true;

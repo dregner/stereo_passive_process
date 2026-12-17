@@ -1,11 +1,10 @@
 #include "passive_stereo_capture/pipeline/passive_stereo_node.hpp"
 #include "passive_stereo_capture/processing/gpu_image_processor.hpp"
 #include "passive_stereo_capture/processing/bayer_preview.hpp"
+#include "passive_stereo_capture/processing/clahe_processor.hpp"
 #include "passive_stereo_capture/processing/color_correction.hpp"
 #include "passive_stereo_capture/processing/spinnaker_color_correction.hpp"
 #include <cstring>
-#include <yaml-cpp/yaml.h>
-#include <cmath>
 #include <algorithm>
 
 namespace passive_stereo_capture
@@ -93,7 +92,7 @@ void PassiveStereoNode::processSnapshotColor(StereoFrame & frame)
 {
     if (get_parameter("color_conversion_backend").as_string() == "cuda") {
         GpuProcessingConfig config;
-        config.color_correction = true;
+        config.color_correction = color_correction_enabled_;
         config.output_srgb = color_output_srgb_;
         config.ccm_left = color_ccm_left_;
         config.ccm_right = color_ccm_right_;
@@ -103,19 +102,28 @@ void PassiveStereoNode::processSnapshotColor(StereoFrame & frame)
             frame.right_raw, frame.right_metadata, /*depth=*/true, /*preview=*/false);
         downloadGpuImage(*gpu->left, gpu->ready, frame.left_rgb, cudaStreamPerThread);
         downloadGpuImage(*gpu->right, gpu->ready, frame.right_rgb, cudaStreamPerThread);
-        return;
+    } else {
+        Spinnaker::ImageProcessor processor;
+        if (!convertCpuFrame(frame, processor))
+            throw std::runtime_error("CPU Bayer conversion failed for color snapshot");
+        const bool sdk_ccm = useSdkColorCorrection();
+        Spinnaker::CCMSettings left_settings, right_settings;
+        if (sdk_ccm) {
+            left_settings = sdkSettings(color_ccm_left_);
+            right_settings = sdkSettings(color_ccm_right_);
+        }
+        if (color_correction_enabled_ || color_output_srgb_)
+            correctCpuFrame(frame, sdk_ccm, left_settings, right_settings);
     }
-
-    Spinnaker::ImageProcessor processor;
-    if (!convertCpuFrame(frame, processor))
-        throw std::runtime_error("CPU Bayer conversion failed for color snapshot");
-    const bool sdk_ccm = useSdkColorCorrection();
-    Spinnaker::CCMSettings left_settings, right_settings;
-    if (sdk_ccm) {
-        left_settings = sdkSettings(color_ccm_left_);
-        right_settings = sdkSettings(color_ccm_right_);
+    if (!raw_bayer_mode_) {
+        cv::Ptr<cv::CLAHE> clahe;
+        if (clahe_config_.enabled) {
+            const auto tiles = clahe_config_.tiles;
+            clahe = cv::createCLAHE(clahe_config_.clip, cv::Size(tiles, tiles));
+        }
+        frame.left_rgb = enhanceRgbLab(frame.left_rgb, clahe, /*denoise_shadows=*/true);
+        frame.right_rgb = enhanceRgbLab(frame.right_rgb, clahe, /*denoise_shadows=*/true);
     }
-    correctCpuFrame(frame, sdk_ccm, left_settings, right_settings);
 }
 
 void PassiveStereoNode::preprocessThread()
@@ -125,39 +133,17 @@ void PassiveStereoNode::preprocessThread()
     GpuProcessingConfig gpu_config;
     RateLimiter gpu_depth_limiter, gpu_preview_limiter;
     Spinnaker::ImageProcessor preview_processor;
-    const bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
+    bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
     const bool sdk_ccm = !use_cuda && useSdkColorCorrection();
     Spinnaker::CCMSettings left_settings, right_settings;
     try {
-        const auto path=get_parameter("shadow_preview_profile").as_string();
-        if (!path.empty()) {
-            if (!use_cuda || !raw_bayer_mode_ || get_parameter("raw_pixel_format").as_string()!="BayerRG12p")
-                throw std::invalid_argument("shadow_preview_profile requires CUDA raw_bayer and BayerRG12p");
-            const auto yaml=YAML::LoadFile(path);
-            for (int i=0;i<2;++i) {
-                const auto camera=yaml[i?"right":"left"];
-                auto &profile=gpu_config.shadow_cameras[i];
-                profile.serial=camera["serial"].as<std::string>();
-                if(profile.serial.empty() || profile.serial!=get_parameter(i?"cam_right_serial":"cam_left_serial").as_string())
-                    throw std::invalid_argument("Shadow profile camera serial mismatch");
-                auto read_coefficients=[&](const char *key,float *dst,size_t size){
-                    auto values=camera[key].as<std::vector<float>>();
-                    if(values.size()!=size || !std::all_of(values.begin(),values.end(),[](float v){return std::isfinite(v);}))
-                        throw std::invalid_argument(std::string("Invalid shadow profile coefficients: ")+key);
-                    std::copy(values.begin(),values.end(),dst);
-                };
-                read_coefficients("linear_rgb",profile.linear_rgb.val,9);
-                read_coefficients("chroma",profile.chroma.val,6);
-                profile.denoise_sigma=camera["denoise_sigma"].as<float>();
-                if(!std::isfinite(profile.denoise_sigma) || profile.denoise_sigma<=0 || profile.denoise_sigma>10)
-                    throw std::invalid_argument("Invalid shadow profile denoise_sigma");
-            }
-            gpu_config.lab_shadow_preview=true;
-        }
         if (use_cuda) {
             auto & config = gpu_config;
             config.color_correction = color_correction_enabled_;
             config.output_srgb = color_output_srgb_;
+            config.slam_output_srgb = slam_output_srgb_;
+            config.lab_shadow_preview = !shadow_cameras_[0].serial.empty();
+            std::copy(shadow_cameras_.begin(), shadow_cameras_.end(), config.shadow_cameras);
             config.ccm_left = color_ccm_left_;
             config.ccm_right = color_ccm_right_;
             config.clahe = clahe_config_.enabled;
@@ -187,7 +173,6 @@ void PassiveStereoNode::preprocessThread()
                 RCLCPP_WARN(get_logger(), "Raw publish failed: %s", e.what());
             }
         }
-        // Separate frame metadata prevents races with the already running SLAM worker.
         auto color_frame = std::make_shared<StereoFrame>(*raw_frame);
         if (use_cuda) {
             const double stamp = raw_frame->stamp.seconds();
@@ -197,34 +182,33 @@ void PassiveStereoNode::preprocessThread()
                                (depth_hz <= 0 || gpu_depth_limiter.ready(stamp, depth_hz));
             const bool preview = prev_worker_ && prev_worker_->hasSubscribers() &&
                                  (preview_hz <= 0 || gpu_preview_limiter.ready(stamp, preview_hz));
-            const bool slam = raw_bayer_mode_ && slam_worker_;
-            if (!depth && !preview && !slam) continue;
+            if (!depth && !preview && !slam_gpu_input_) continue;
             try {
                 if (!gpu_processor) gpu_processor = std::make_unique<GpuImageProcessor>(gpu_config);
                 color_frame->gpu = gpu_processor->process(raw_frame->left_raw, raw_frame->left_metadata,
                                                           raw_frame->right_raw, raw_frame->right_metadata,
-                                                          depth, preview, slam);
-                if (slam) slam_worker_->push(color_frame);
+                                                          depth, preview, slam_gpu_input_);
+                if (slam_gpu_input_) slam_worker_->push(color_frame);
                 if (depth) disp_worker_->push(color_frame);
                 if (preview) prev_worker_->push(color_frame);
+                continue;
             } catch (const std::exception & e) {
-                RCLCPP_ERROR(get_logger(), "CUDA preprocessing failed: %s", e.what());
-                rclcpp::shutdown();
-                return;
+                RCLCPP_ERROR(get_logger(), "CUDA preprocessing failed, continuing on CPU: %s", e.what());
+                gpu_processor.reset();
+                use_cuda = false;
             }
+        }
+        if (slam_gpu_input_) slam_worker_->push(raw_frame);
+        if (!disp_worker_ && !prev_worker_) continue;
+        try {
+            if (!convertCpuFrame(*color_frame, preview_processor)) continue;
+            if (color_correction_enabled_ || color_output_srgb_)
+                correctCpuFrame(*color_frame, sdk_ccm, left_settings, right_settings);
+        } catch (const std::exception & e) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
+                "CPU preview/depth processing failed: %s", e.what());
             continue;
         }
-        if (!convertCpuFrame(*color_frame, preview_processor)) continue;
-        if (color_correction_enabled_ || color_output_srgb_) {
-            try {
-                correctCpuFrame(*color_frame, sdk_ccm, left_settings, right_settings);
-            } catch (const std::exception & e) {
-                RCLCPP_ERROR(get_logger(), "Color correction failed: %s", e.what());
-                rclcpp::shutdown();
-                return;
-            }
-        }
-        if (raw_bayer_mode_ && slam_worker_) slam_worker_->push(color_frame);
         if (disp_worker_) disp_worker_->push(color_frame);
         if (prev_worker_) prev_worker_->push(color_frame);
     }

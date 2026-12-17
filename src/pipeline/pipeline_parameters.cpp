@@ -49,6 +49,7 @@ void PassiveStereoNode::declareParameters()
 
     // SLAM
     declare_parameter("slam_enabled", true);
+    declare_parameter("slam_enable_clahe", true);
     declare_parameter("slam_voc_file", std::string(""));
     declare_parameter("slam_settings_file", std::string(""));
     declare_parameter("slam_scale_factor", 1.0);

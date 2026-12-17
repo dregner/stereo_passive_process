@@ -156,9 +156,9 @@ SpinnakerGrabber::SpinnakerGrabber(const CameraConfig & cfg)
         throw std::invalid_argument("frame_rate must be positive and finite");
     if (cfg_.acquisition_mode == "raw_bayer") bayerFormat(cfg_.raw_pixel_format);
     if (!cfg_.color_profile_left.empty() || !cfg_.color_profile_right.empty()) {
-        if (cfg_.acquisition_mode != "raw_bayer" || !cfg_.host_color_correction ||
+        if (!cfg_.host_color_correction ||
             cfg_.color_profile_left.empty() || cfg_.color_profile_right.empty())
-            throw std::invalid_argument("Color profiles require raw_bayer, host correction and both files");
+            throw std::invalid_argument("Color profiles require host correction and both files");
         for (bool left : {true, false}) {
             const auto p = loadCameraColorProfile(left ? cfg_.color_profile_left : cfg_.color_profile_right);
             if (p.side != (left ? "left" : "right") || p.serial != (left ? cfg_.serial_left : cfg_.serial_right))
@@ -252,6 +252,8 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
 {
     auto & settings = is_left ? left_settings_ : right_settings_;
     const bool raw_mode = cfg_.acquisition_mode == "raw_bayer";
+    const auto & profile_path = is_left ? cfg_.color_profile_left : cfg_.color_profile_right;
+    const bool bypass_isp = raw_mode || !profile_path.empty();
     std::string transport = "unavailable";
     CEnumerationPtr device_type = cam->GetTLDeviceNodeMap().GetNode("DeviceType");
     if (IsAvailable(device_type) && IsReadable(device_type)) {
@@ -293,7 +295,7 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     }
 
     // Host CCM is applied after demosaicing; avoid applying a second camera CCM.
-    if (cfg_.host_color_correction) {
+    if (cfg_.host_color_correction && !bypass_isp) {
         CBooleanPtr enabled = cam->GetNodeMap().GetNode("ColorTransformationEnable");
         if (IsAvailable(enabled)) {
             if (IsWritable(enabled)) enabled->SetValue(false);
@@ -328,13 +330,13 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     }
 
     // ── White balance ─────────────────────────────────────────────────────────
-    if (!raw_mode && cfg_.balance_white_auto) {
+    if (!bypass_isp && cfg_.balance_white_auto) {
         setEnum(cam, "BalanceWhiteAuto", "Continuous");
     } else {
         setEnum(cam, "BalanceWhiteAuto", "Off");
     }
 
-    if (raw_mode) {
+    if (bypass_isp) {
         // Try disabling individual processing stages before ISP gates their nodes.
         setBool(cam, "GammaEnable", false);
         setEnum(cam, "LUTSelector", "LUT1");
@@ -359,12 +361,14 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
         // A verified ISP bypass is mandatory. Gated gamma/LUT nodes remain unknown,
         // never silently reported as disabled.
         if (!nodeFalse(readNode(cam, "IspEnable")))
-            throw std::runtime_error("raw_bayer requires readable, disabled IspEnable");
+            throw std::runtime_error("Raw acquisition or host color profiles require readable, disabled IspEnable");
         for (const char * stage : {"GammaEnable", "LUTEnable", "ColorTransformationEnable"}) {
             const auto value = readNode(cam, stage);
             if (value == "true" || value == "True" || value == "1")
                 throw std::runtime_error(std::string("Processing stage still enabled: ") + stage);
         }
+    }
+    if (raw_mode) {
         if (readNode(cam, "AcquisitionMode") != "Continuous")
             throw std::runtime_error("Cannot verify continuous acquisition mode");
         const auto width_max = readNode(cam, "WidthMax");
@@ -425,14 +429,13 @@ void SpinnakerGrabber::configureCamera(CameraPtr cam, bool is_left)
     for (const auto & [name, value] : readSettings(cam)) settings[name] = value;
     settings["acquisition_mode"] = cfg_.acquisition_mode;
     settings["host_processing"] = "none";
-    settings["raw_processing_evidence"] = raw_mode ?
+    settings["raw_processing_evidence"] = bypass_isp ?
         "IspEnable_readback_false; gated_stages_unknown_see_individual_readbacks" : "legacy";
     settings["ExposureTime_node_at_configuration_us"] = readNode(cam, "ExposureTime");
     settings["Gain_node_at_configuration_dB"] = readNode(cam, "Gain");
     settings["settings_source"] = "node_readback_before_acquisition";
-    settings["white_balance_application"] = raw_mode ? "ISP_bypassed" : "camera_ISP_dependent";
+    settings["white_balance_application"] = bypass_isp ? "ISP_bypassed" : "camera_ISP_dependent";
     settings["derived_output_transfer"] = cfg_.derived_output_srgb ? "sRGB" : "linear";
-    const auto &profile_path = is_left ? cfg_.color_profile_left : cfg_.color_profile_right;
     if (!profile_path.empty()) {
         const auto profile = loadCameraColorProfile(profile_path);
         if (profile.serial != getCameraSerial(cam))

@@ -16,7 +16,8 @@ public:
 
     const std::filesystem::path & directory() const { return directory_; }
     void save(const cv::Mat & left_bayer, const cv::Mat & right_bayer,
-              const FrameMetadata & left_metadata = {}, const FrameMetadata & right_metadata = {});
+              const FrameMetadata & left_metadata = {}, const FrameMetadata & right_metadata = {},
+              const cv::Mat & left_processed_rgb = {}, const cv::Mat & right_processed_rgb = {});
 
 private:
     std::filesystem::path directory_;

@@ -3,8 +3,10 @@
 #include "passive_stereo_capture/recording/raw_snapshot.hpp"
 #include "passive_stereo_capture/processing/color_correction.hpp"
 #include "passive_stereo_capture/processing/camera_color_profile.hpp"
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <yaml-cpp/yaml.h>
 
 namespace passive_stereo_capture
 {
@@ -52,9 +54,12 @@ void PassiveStereoNode::configureImages()
     if (transfer != "auto" && transfer != "linear" && transfer != "srgb")
         throw std::invalid_argument("color_output_transfer must be auto, linear or srgb");
     color_output_srgb_ = transfer == "srgb" || (transfer == "auto" && profiles);
+    slam_output_srgb_ = color_output_srgb_ || (transfer == "auto" && raw_bayer_mode_);
     if (profiles) {
-        if (left_profile.empty() || right_profile.empty() || !raw_bayer_mode_)
-            throw std::invalid_argument("Color profiles require both files and acquisition_mode=raw_bayer");
+        if (left_profile.empty())
+            throw std::invalid_argument("color_profile_left is required when color_profile_right is set");
+        if (right_profile.empty())
+            throw std::invalid_argument("color_profile_right is required when color_profile_left is set");
         color_correction_enabled_ = true;
     }
     if (color_correction_enabled_) {
@@ -82,6 +87,33 @@ void PassiveStereoNode::configureImages()
     }
     RCLCPP_INFO(get_logger(), "Processed RGB output transfer=%s (camera RAW unchanged)",
                 color_output_srgb_ ? "sRGB" : "linear");
+
+    const auto shadow_path = get_parameter("shadow_preview_profile").as_string();
+    if (shadow_path.empty()) return;
+    if (get_parameter("color_conversion_backend").as_string() != "cuda" || !raw_bayer_mode_ ||
+        get_parameter("raw_pixel_format").as_string() != "BayerRG12p")
+        throw std::invalid_argument("shadow_preview_profile requires CUDA raw_bayer and BayerRG12p");
+    const auto yaml = YAML::LoadFile(shadow_path);
+    for (std::size_t side = 0; side < shadow_cameras_.size(); ++side) {
+        const auto camera = yaml[side ? "right" : "left"];
+        auto & profile = shadow_cameras_[side];
+        profile.serial = camera["serial"].as<std::string>();
+        if (profile.serial.empty() ||
+            profile.serial != get_parameter(side ? "cam_right_serial" : "cam_left_serial").as_string())
+            throw std::invalid_argument("Shadow profile camera serial mismatch");
+        const auto read_coefficients = [&](const char * key, float * dst, std::size_t size) {
+            const auto values = camera[key].as<std::vector<float>>();
+            if (values.size() != size ||
+                !std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }))
+                throw std::invalid_argument(std::string("Invalid shadow profile coefficients: ") + key);
+            std::copy(values.begin(), values.end(), dst);
+        };
+        read_coefficients("linear_rgb", profile.linear_rgb.val, 9);
+        read_coefficients("chroma", profile.chroma.val, 6);
+        profile.denoise_sigma = camera["denoise_sigma"].as<float>();
+        if (!std::isfinite(profile.denoise_sigma) || profile.denoise_sigma <= 0 || profile.denoise_sigma > 10)
+            throw std::invalid_argument("Invalid shadow profile denoise_sigma");
+    }
 }
 
 void PassiveStereoNode::configureTrigger()
@@ -174,7 +206,17 @@ void PassiveStereoNode::startSlam()
         slam_cfg.tracked_image_hz = get_parameter("slam_tracked_image_hz").as_double();
         slam_cfg.clahe_clip = clahe_config_.clip;
         slam_cfg.clahe_tiles = clahe_config_.tiles;
-        slam_cfg.clahe_enabled = clahe_config_.enabled;
+        slam_cfg.clahe_enabled = get_parameter("slam_enable_clahe").as_bool();
+        slam_gpu_input_ = raw_bayer_mode_ && get_parameter("color_conversion_backend").as_string() == "cuda";
+        const bool shadow_profile = !shadow_cameras_[0].serial.empty();
+        slam_cfg.color_correction = shadow_profile || color_correction_enabled_;
+        slam_cfg.output_srgb = slam_output_srgb_;
+        slam_cfg.ccm_left = shadow_profile ? shadow_cameras_[0].linear_rgb : color_ccm_left_;
+        slam_cfg.ccm_right = shadow_profile ? shadow_cameras_[1].linear_rgb : color_ccm_right_;
+        if (shadow_profile) {
+            slam_cfg.profile_left_serial = shadow_cameras_[0].serial;
+            slam_cfg.profile_right_serial = shadow_cameras_[1].serial;
+        }
         slam_cfg.trace_path = get_parameter("slam_trace_path").as_string();
 
         if (slam_cfg.enu_publish) {
@@ -188,7 +230,11 @@ void PassiveStereoNode::startSlam()
         slam_worker_ =
             std::make_unique<SlamWorker>(this, pub_pose, pub_cloud, pub_path, slam_cfg, pub_tracked_image);
         slam_worker_->start();
-        RCLCPP_INFO(get_logger(), "SLAM worker started");
+        RCLCPP_INFO(get_logger(), "SLAM worker started (input=%s, WB/CCM=%s, transfer=%s, CLAHE=%s)",
+                    slam_gpu_input_ ? "CUDA with CPU fallback" : "direct CPU",
+                    shadow_profile ? "shadow profile" : color_correction_enabled_ ? "configured" : "camera",
+                    slam_cfg.output_srgb ? "sRGB" : "as captured",
+                    slam_cfg.clahe_enabled ? "on" : "off");
 
         reset_srv_ = create_service<std_srvs::srv::Trigger>(
             topicName("slam/reset"),

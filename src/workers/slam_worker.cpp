@@ -1,6 +1,7 @@
 #include "passive_stereo_capture/workers/slam_worker.hpp"
+#include "passive_stereo_capture/processing/bayer_preview.hpp"
+#include "passive_stereo_capture/processing/color_correction.hpp"
 #include "passive_stereo_capture/processing/gpu_image_processor.hpp"
-#include "passive_stereo_capture/processing/bayer_format.hpp"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -54,7 +55,11 @@ SlamWorker::~SlamWorker()
     stop();
 }
 
-void SlamWorker::push(StereoFramePtr frame) { queue_.push(std::move(frame)); }
+void SlamWorker::push(StereoFramePtr frame)
+{
+    ++received_frames_;
+    queue_.push(std::move(frame));
+}
 
 void SlamWorker::start()
 {
@@ -313,6 +318,30 @@ void SlamWorker::run()
     }
     uint64_t previous_frame_id = 0;
     bool have_previous_frame = false;
+    std::unique_ptr<Spinnaker::ImageProcessor> bayer_processor;
+    const auto cpuGray = [&](const cv::Mat & raw, const FrameMetadata & metadata,
+                             const cv::Matx33f & ccm, const std::string & profile_serial,
+                             cv::Mat & gray) {
+        const auto & format = metadata.at("pixel_format");
+        if (!profile_serial.empty() &&
+            (format != "BayerRG12p" || metadata.at("serial") != profile_serial))
+            throw std::invalid_argument("SLAM shadow profile requires the calibrated RG12p stereo pair");
+        if (format == "BayerRG8" && !cfg_.color_correction && !cfg_.output_srgb) {
+            cv::cvtColor(raw, gray, cv::COLOR_BayerRGGB2GRAY);
+            return;
+        }
+
+        cv::Mat rgb;
+        if (format == "BayerRG8") {
+            cv::cvtColor(raw, rgb, cv::COLOR_BayerRGGB2RGB);
+        } else {
+            if (!bayer_processor) bayer_processor = std::make_unique<Spinnaker::ImageProcessor>();
+            const auto bgr = bayerPreview(raw, metadata, *bayer_processor);
+            cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+        }
+        if (cfg_.color_correction || cfg_.output_srgb) correctRgb(rgb, ccm, cfg_.output_srgb);
+        cv::cvtColor(rgb, gray, cv::COLOR_RGB2GRAY);
+    };
     while (running_.load()) {
         StereoFramePtr frame;
         if (!queue_.pop(frame)) continue;
@@ -331,44 +360,52 @@ void SlamWorker::run()
 
         tryLookupTf();
 
-        cv::Mat left_gray, right_gray;
+        cv::Mat left_small, right_small;
         try {
+            cv::Mat left_gray, right_gray;
             if (frame->gpu && frame->gpu->slam_left && frame->gpu->slam_right) {
-                if (!download_stream) {
-                    const auto status = cudaStreamCreateWithFlags(&download_stream, cudaStreamNonBlocking);
-                    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+                try {
+                    if (!download_stream) {
+                        const auto status = cudaStreamCreateWithFlags(&download_stream, cudaStreamNonBlocking);
+                        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+                    }
+                    downloadGpuImage(*frame->gpu->slam_left, frame->gpu->ready, left_gray, download_stream);
+                    downloadGpuImage(*frame->gpu->slam_right, frame->gpu->ready, right_gray, download_stream);
+                } catch (const std::exception & e) {
+                    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                        "SLAM CUDA download failed, converting this pair on CPU: %s", e.what());
+                    left_gray.release();
+                    right_gray.release();
                 }
-                downloadGpuImage(*frame->gpu->slam_left, frame->gpu->ready, left_gray, download_stream);
-                downloadGpuImage(*frame->gpu->slam_right, frame->gpu->ready, right_gray, download_stream);
-            } else if (!frame->left_rgb.empty() && !frame->right_rgb.empty()) {
-                cv::cvtColor(frame->left_rgb, left_gray, cv::COLOR_RGB2GRAY);
-                cv::cvtColor(frame->right_rgb, right_gray, cv::COLOR_RGB2GRAY);
+            }
+            if (left_gray.empty() || right_gray.empty()) {
+                if (!frame->left_rgb.empty() && !frame->right_rgb.empty()) {
+                    cv::cvtColor(frame->left_rgb, left_gray, cv::COLOR_RGB2GRAY);
+                    cv::cvtColor(frame->right_rgb, right_gray, cv::COLOR_RGB2GRAY);
+                } else {
+                    cpuGray(frame->left_raw, frame->left_metadata, cfg_.ccm_left, cfg_.profile_left_serial, left_gray);
+                    cpuGray(frame->right_raw, frame->right_metadata, cfg_.ccm_right, cfg_.profile_right_serial, right_gray);
+                }
+            }
+            if (left_gray.empty() || left_gray.size() != right_gray.size())
+                throw std::invalid_argument("SLAM stereo input requires two nonempty images of equal size");
+
+            if (cfg_.scale_factor != 1.0 && cfg_.scale_factor > 0.0) {
+                cv::resize(left_gray, left_small, cv::Size(), cfg_.scale_factor, cfg_.scale_factor, cv::INTER_LINEAR);
+                cv::resize(right_gray, right_small, cv::Size(), cfg_.scale_factor, cfg_.scale_factor, cv::INTER_LINEAR);
             } else {
-                if (bayerFormat(frame->left_metadata.at("pixel_format")).bits != 8 ||
-                    bayerFormat(frame->right_metadata.at("pixel_format")).bits != 8)
-                    throw std::runtime_error("Packed Bayer requires processed SLAM input");
-                cv::cvtColor(frame->left_raw, left_gray, cv::COLOR_BayerRGGB2GRAY);
-                cv::cvtColor(frame->right_raw, right_gray, cv::COLOR_BayerRGGB2GRAY);
+                left_small = left_gray;
+                right_small = right_gray;
+            }
+            if (cfg_.clahe_enabled) {
+                clahe_gray_->apply(left_small, left_small);
+                clahe_gray_->apply(right_small, right_small);
             }
         } catch (const std::exception &e) {
+            ++input_errors_;
             RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-                "SLAM image conversion failed: %s", e.what());
+                "SLAM input preparation failed for pair %lu: %s", frame->frame_id, e.what());
             continue;
-        }
-
-
-        cv::Mat left_small, right_small;
-        if (cfg_.scale_factor != 1.0 && cfg_.scale_factor > 0.0) {
-            cv::resize(left_gray,  left_small,  cv::Size(), cfg_.scale_factor, cfg_.scale_factor, cv::INTER_LINEAR);
-            cv::resize(right_gray, right_small, cv::Size(), cfg_.scale_factor, cfg_.scale_factor, cv::INTER_LINEAR);
-        } else {
-            left_small  = left_gray;
-            right_small = right_gray;
-        }
-
-        if (cfg_.clahe_enabled) {
-            clahe_gray_->apply(left_small,  left_small);
-            clahe_gray_->apply(right_small, right_small);
         }
 
         const auto tracking_start = std::chrono::steady_clock::now();

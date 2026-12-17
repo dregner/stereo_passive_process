@@ -37,6 +37,7 @@ struct GpuProcessingConfig {
     cv::Matx33f ccm_left{cv::Matx33f::eye()}, ccm_right{cv::Matx33f::eye()};
     bool color_correction{false}, clahe{false};
     bool output_srgb{false}; // Encode linear corrected RGB before RGB8/CLAHE.
+    bool slam_output_srgb{false};
     bool lab_shadow_preview{false};
     ShadowCameraProfile shadow_cameras[2];
     double clahe_clip{2.0};
