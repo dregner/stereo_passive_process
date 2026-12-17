@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 namespace passive_stereo_capture
 {
@@ -24,13 +25,18 @@ using Field = sensor_msgs::msg::PointField;
 
 constexpr bool host_big_endian = std::endian::native == std::endian::big;
 
-fs::path stampedPath(const fs::path & directory, const builtin_interfaces::msg::Time & stamp,
-    const char * extension)
+std::string stampedStem(const builtin_interfaces::msg::Time & stamp)
 {
     std::ostringstream name;
     name.imbue(std::locale::classic());
     name << stamp.sec << '.' << std::setfill('0') << std::setw(9) << stamp.nanosec;
-    const auto stem = name.str();
+    return name.str();
+}
+
+fs::path stampedPath(const fs::path & directory, const builtin_interfaces::msg::Time & stamp,
+    const char * extension)
+{
+    const auto stem = stampedStem(stamp);
     auto path = directory / (stem + extension);
     for (unsigned int suffix = 1; fs::exists(path); ++suffix)
         path = directory / (stem + "_" + std::to_string(suffix) + extension);
@@ -42,10 +48,17 @@ fs::path temporaryPath(const fs::path & path)
     return path.parent_path() / (path.stem().string() + ".partial" + path.extension().string());
 }
 
-void writePng(const fs::path & path, const cv::Mat & bayer)
+void writePng(const fs::path & path, const cv::Mat & image)
 {
-    if (!cv::imwrite(path.string(), bayer, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+    if (!cv::imwrite(path.string(), image, {cv::IMWRITE_PNG_COMPRESSION, 1}))
         throw std::runtime_error("Could not write PNG: " + path.string());
+}
+
+void writeColorPng(const fs::path & path, const cv::Mat & rgb)
+{
+    cv::Mat bgr;
+    cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+    writePng(path, bgr);
 }
 
 template<class T>
@@ -80,7 +93,7 @@ FieldWriter fieldWriter(const Field & field)
 }
 }  // namespace
 
-void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
+void writeStereoPair(const fs::path & directory, const StereoFrame & frame, bool save_color)
 {
     if (frame.left_raw.empty() || frame.right_raw.empty() ||
         frame.left_raw.type() != CV_8UC1 || frame.right_raw.type() != CV_8UC1)
@@ -93,23 +106,38 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
     const auto format = formatOf(frame.left_metadata);
     if (formatOf(frame.right_metadata).name != format.name)
         throw std::invalid_argument("Stereo raw formats must match");
-    if (format.bits > 8) {
-        for (const auto & side : {std::make_pair(&frame.left_raw,&frame.left_metadata),
-                                 std::make_pair(&frame.right_raw,&frame.right_metadata)}) {
-            if (format.rowBytes(std::stoull(side.second->at("width"))) != static_cast<size_t>(side.first->cols) ||
-                std::stoull(side.second->at("height")) != static_cast<size_t>(side.first->rows))
-                throw std::invalid_argument("Packed Bayer geometry mismatch");
-        }
-    }
     const bool packed = format.bits > 8;
-    const auto left = stampedPath(directory / "left", frame.stamp, format.extension.c_str());
-    const auto right = directory / "right" / left.filename();
-    const auto left_temp = temporaryPath(left);
-    const auto right_temp = temporaryPath(right);
-    auto left_json = left; left_json.replace_extension(".json");
-    auto right_json = right; right_json.replace_extension(".json");
-    const auto left_json_temp = temporaryPath(left_json);
-    const auto right_json_temp = temporaryPath(right_json);
+    const auto validateGeometry = [&](const cv::Mat & raw, const FrameMetadata & metadata,
+                                      const cv::Mat & rgb) {
+        const auto width = packed ? std::stoull(metadata.at("width")) : raw.cols;
+        if (packed && (format.rowBytes(width) != static_cast<size_t>(raw.cols) ||
+                       std::stoull(metadata.at("height")) != static_cast<size_t>(raw.rows)))
+            throw std::invalid_argument("Packed Bayer geometry mismatch");
+        if (save_color && (rgb.type() != CV_8UC3 || rgb.rows != raw.rows ||
+                           static_cast<size_t>(rgb.cols) != width))
+            throw std::invalid_argument("Expected a native-resolution RGB8 stereo pair");
+    };
+    validateGeometry(frame.left_raw, frame.left_metadata, frame.left_rgb);
+    validateGeometry(frame.right_raw, frame.right_metadata, frame.right_rgb);
+
+    const auto left_dir = directory / "left";
+    const auto right_dir = directory / "right";
+    const auto stem = stampedStem(frame.stamp);
+    std::array<fs::path, 6> paths;
+    const size_t count = save_color ? paths.size() : 4;
+    for (unsigned int suffix = 0;; ++suffix) {
+        const auto name = suffix == 0 ? stem : stem + "_" + std::to_string(suffix);
+        paths = {left_dir / (name + format.extension), right_dir / (name + format.extension),
+                 left_dir / (name + ".json"), right_dir / (name + ".json"),
+                 left_dir / (name + "_color.png"), right_dir / (name + "_color.png")};
+        if (std::none_of(paths.begin(), paths.begin() + count, [](const fs::path & path) {
+                return fs::exists(fs::symlink_status(path));
+            }))
+            break;
+    }
+
+    std::array<fs::path, 6> temp_paths;
+    std::transform(paths.begin(), paths.begin() + count, temp_paths.begin(), temporaryPath);
     auto writeMetadata = [packed,format](const fs::path & path, FrameMetadata metadata, const cv::Mat & image) {
         metadata["saved_encoding"] = packed ? "PFNC_" + format.name + "_binary" : "PNG_mono8_BayerRG8";
         metadata["saved_processing"] = "none";
@@ -131,30 +159,25 @@ void writeStereoPair(const fs::path & directory, const StereoFrame & frame)
             output.write(reinterpret_cast<const char *>(image.ptr(row)), image.cols);
         output.close();
     };
-    bool left_committed = false;
-    bool right_committed = false;
-    bool left_json_committed = false;
+    const auto & [left, right, left_json, right_json, left_color, right_color] = temp_paths;
+    size_t committed = 0;
     try {
-        writeImage(left_temp, frame.left_raw);
-        writeImage(right_temp, frame.right_raw);
-        writeMetadata(left_json_temp, frame.left_metadata, frame.left_raw);
-        writeMetadata(right_json_temp, frame.right_metadata, frame.right_raw);
-        fs::rename(left_temp, left);
-        left_committed = true;
-        fs::rename(right_temp, right);
-        right_committed = true;
-        fs::rename(left_json_temp, left_json);
-        left_json_committed = true;
-        fs::rename(right_json_temp, right_json);
+        writeImage(left, frame.left_raw);
+        writeImage(right, frame.right_raw);
+        writeMetadata(left_json, frame.left_metadata, frame.left_raw);
+        writeMetadata(right_json, frame.right_metadata, frame.right_raw);
+        if (save_color) {
+            writeColorPng(left_color, frame.left_rgb);
+            writeColorPng(right_color, frame.right_rgb);
+        }
+        for (; committed < count; ++committed)
+            fs::rename(temp_paths[committed], paths[committed]);
     } catch (...) {
         std::error_code ignored;
-        fs::remove(left_temp, ignored);
-        fs::remove(right_temp, ignored);
-        fs::remove(left_json_temp, ignored);
-        fs::remove(right_json_temp, ignored);
-        if (left_committed) fs::remove(left, ignored);
-        if (right_committed) fs::remove(right, ignored);
-        if (left_json_committed) fs::remove(left_json, ignored);
+        for (size_t i = committed; i < count; ++i)
+            fs::remove(temp_paths[i], ignored);
+        for (size_t i = 0; i < committed; ++i)
+            fs::remove(paths[i], ignored);
         throw;
     }
 }

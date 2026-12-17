@@ -10,6 +10,13 @@
 
 namespace passive_stereo_capture
 {
+namespace
+{
+Spinnaker::CCMSettings sdkSettings(const cv::Matx33f & matrix)
+{
+    return spinnakerCcmSettings(std::vector<double>(matrix.val, matrix.val + 9));
+}
+}  // namespace
 
 void PassiveStereoNode::publishRawFrame(const StereoFramePtr & frame)
 {
@@ -76,6 +83,41 @@ void PassiveStereoNode::correctCpuFrame(StereoFrame & frame, bool sdk_ccm,
     }
 }
 
+bool PassiveStereoNode::useSdkColorCorrection() const
+{
+    return color_correction_enabled_ && !color_output_srgb_ &&
+           get_parameter("color_correction_backend").as_string() == "spinnaker";
+}
+
+void PassiveStereoNode::processSnapshotColor(StereoFrame & frame)
+{
+    if (get_parameter("color_conversion_backend").as_string() == "cuda") {
+        GpuProcessingConfig config;
+        config.color_correction = true;
+        config.output_srgb = color_output_srgb_;
+        config.ccm_left = color_ccm_left_;
+        config.ccm_right = color_ccm_right_;
+        // Request the corrected RGB outputs at native size, before rectification.
+        GpuImageProcessor processor(config);
+        const auto gpu = processor.process(frame.left_raw, frame.left_metadata,
+            frame.right_raw, frame.right_metadata, /*depth=*/true, /*preview=*/false);
+        downloadGpuImage(*gpu->left, gpu->ready, frame.left_rgb, cudaStreamPerThread);
+        downloadGpuImage(*gpu->right, gpu->ready, frame.right_rgb, cudaStreamPerThread);
+        return;
+    }
+
+    Spinnaker::ImageProcessor processor;
+    if (!convertCpuFrame(frame, processor))
+        throw std::runtime_error("CPU Bayer conversion failed for color snapshot");
+    const bool sdk_ccm = useSdkColorCorrection();
+    Spinnaker::CCMSettings left_settings, right_settings;
+    if (sdk_ccm) {
+        left_settings = sdkSettings(color_ccm_left_);
+        right_settings = sdkSettings(color_ccm_right_);
+    }
+    correctCpuFrame(frame, sdk_ccm, left_settings, right_settings);
+}
+
 void PassiveStereoNode::preprocessThread()
 {
     // Packed Bayer is unpacked and color corrected once, then shared by consumers.
@@ -84,8 +126,7 @@ void PassiveStereoNode::preprocessThread()
     RateLimiter gpu_depth_limiter, gpu_preview_limiter;
     Spinnaker::ImageProcessor preview_processor;
     const bool use_cuda = get_parameter("color_conversion_backend").as_string() == "cuda";
-    const bool sdk_ccm = !use_cuda && !color_output_srgb_ && color_correction_enabled_ &&
-                         get_parameter("color_correction_backend").as_string() == "spinnaker";
+    const bool sdk_ccm = !use_cuda && useSdkColorCorrection();
     Spinnaker::CCMSettings left_settings, right_settings;
     try {
         const auto path=get_parameter("shadow_preview_profile").as_string();
@@ -128,10 +169,8 @@ void PassiveStereoNode::preprocessThread()
             config.preview_height = get_parameter("preview_height").as_int();
         }
         if (sdk_ccm) {
-            left_settings =
-                spinnakerCcmSettings(std::vector<double>(color_ccm_left_.val, color_ccm_left_.val + 9));
-            right_settings =
-                spinnakerCcmSettings(std::vector<double>(color_ccm_right_.val, color_ccm_right_.val + 9));
+            left_settings = sdkSettings(color_ccm_left_);
+            right_settings = sdkSettings(color_ccm_right_);
         }
     } catch (const std::exception & e) {
         RCLCPP_ERROR(get_logger(), "Image processing initialization failed: %s", e.what());

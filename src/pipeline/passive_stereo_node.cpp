@@ -207,10 +207,17 @@ void PassiveStereoNode::onSaveRawImages(
     }
 
     try {
-        if (raw_bayer_mode_) writeStereoPair(raw_snapshot_writer_->directory(), *frame);
-        else raw_snapshot_writer_->save(frame->left_raw, frame->right_raw,
-                                        frame->left_metadata, frame->right_metadata);
         const auto directory = raw_snapshot_writer_->directory();
+        if (raw_bayer_mode_ && color_correction_enabled_) {
+            StereoFrame snapshot = *frame;
+            processSnapshotColor(snapshot);
+            writeStereoPair(directory, snapshot, /*save_color=*/true);
+        } else if (raw_bayer_mode_) {
+            writeStereoPair(directory, *frame);
+        } else {
+            raw_snapshot_writer_->save(frame->left_raw, frame->right_raw,
+                frame->left_metadata, frame->right_metadata);
+        }
         if (!sonar) {
             res->success = true;
             res->message = "Stereo images saved to " + directory.string() +

@@ -63,6 +63,8 @@ private:
 
     void onStereoFrame(const RawFrame & left, const RawFrame & right);
     void preprocessThread();
+    void processSnapshotColor(StereoFrame & frame);
+    bool useSdkColorCorrection() const;
     bool convertCpuFrame(StereoFrame & frame, Spinnaker::ImageProcessor & processor);
     void correctCpuFrame(StereoFrame & frame, bool sdk_ccm,
         const Spinnaker::CCMSettings & left_settings, const Spinnaker::CCMSettings & right_settings);
