@@ -6,17 +6,26 @@ Designed to run on a **Jetson Orin Nano Super (JetPack 6.2, aarch64)** with came
 
 ---
 
-Veja [o caminho Bayer bruto, metadados, buffers CUDA e comparação de debayer](docs/raw_bayer.md). Use `acquisition_mode=legacy` (padrão) ou `raw_bayer` (2448×2048, BayerRG12p/ADC12 por padrão, sem processamento de cor; gravação `.bayer12p` + JSON).
+See [the native GPU pipeline](docs/gpu_pipeline.md) and [raw Bayer acquisition, metadata and snapshots](docs/raw_bayer.md). Use `acquisition_mode=legacy` (padrão) ou `raw_bayer` (2448×2048, BayerRG12p/ADC12 por padrão, sem processamento de cor; gravação `.bayer12p` + JSON).
+
+Packed raw modes also provide the existing JPEG preview when `preview_enabled=true`.
+Set `raw_pixel_format` to `BayerRG10p`, `BayerRG12p`, `BayerRG10Packed`, or
+`BayerRG12Packed`; preview conversion runs outside acquisition and does not change
+saved raw data. View the `left/preview/image/compressed` and
+`right/preview/image/compressed` topics. GigE PTP setup is selected automatically
+from each camera's TL `DeviceType`; USB cameras skip it. PTP SlaveOnly still
+requires an external master and does not imply exposure synchronization.
 
 ## Architecture
 
 ```
 Spinnaker raw Bayer stereo pair
   ├─ SLAM queue (latest pending pair) → gray → scale → optional gray CLAHE → ORB-SLAM3
-  └─ Color queue (latest pending pair) → RGB
-       ├─ Depth queue → optional resize → optional Lab L CLAHE → Retinify
-       │              → rate-limited cloud / disparity visualization
-       └─ Preview queue → resize → optional Lab L CLAHE → JPEG
+  └─ Color queue → rate/subscriber gating → upload packed Bayer once
+       → GPU unpack + bilinear demosaic + optional CCM → RGB8
+       ├─ GPU depth resize + optional Lab L CLAHE → event → Retinify D2D input
+       │    → GPU rectification / stereo → requested CPU outputs / ROS
+       └─ GPU preview resize + optional Lab L CLAHE → event → small CPU RGB → JPEG
 ```
 
 SLAM is dispatched before RGB conversion. Frames share owned Bayer storage;
@@ -38,6 +47,17 @@ currently supplies unrectified grayscale. Benchmark rates and latency before
 calibration, but do not interpret the resulting pose scale or cloud as validated
 geometry. Generate matching SLAM and depth settings and enable the appropriate
 rectification when calibrating the final stereo assembly.
+
+### Free-running preview stalls
+
+If both cameras grab ~30 FPS but `PairsHz` approaches zero and `ColorDropped=0`,
+check stereo pairing before tuning image processing. A 10 ms tolerance can reject
+free-running cameras whose phase differs by ~16.7 ms at 30 Hz. Set
+`sync_tolerance_ms: 25.0` in the loaded YAML and restart for an immediate workaround.
+The grabber now applies a 55%-of-period minimum in free-run, logs any adjustment,
+and uses monotonic arrival times. Hardware-trigger tolerance is unchanged.
+`DroppedUnmatched` reports pairing drops; these are separate from color queue drops.
+Arrival pairing does not synchronize exposure times.
 
 ### Live load tests
 
@@ -88,8 +108,8 @@ retrieval fails, because raw color would not align with rectified XYZ.
 | ROS 2 | Jazzy | `ros-jazzy-desktop` or `ros-jazzy-ros-base` |
 | Spinnaker SDK | 4.x | Install to `/opt/spinnaker/` |
 | ORB-SLAM3 | — | Build at `/home/daniel/ORB_SLAM3` |
-| Retinify | — | GPU stereo depth library (`libretinify.so`) |
-| OpenCV | 4.x | With CUDA support recommended |
+| Retinify | 0.1.7 + device-input patch | GPU stereo depth library (`libretinify.so`) |
+| OpenCV | 4.x | CPU modules suffice; CUDA preprocessing is native |
 | CUDA Toolkit | 12.x | For Retinify pinned memory and GPU operations |
 | Eigen3 | 3.4+ | |
 | Sophus | — | From ORB-SLAM3 third-party |
@@ -123,6 +143,8 @@ sudo sysctl -w net.core.wmem_max=26214400
 
 ## Building
 
+First rebuild/install Retinify with the [device-input patch](docs/gpu_pipeline.md#retinify-companion-change). The old host-only library is rejected at configuration time.
+
 ```bash
 cd ~/ros2_ws
 source /opt/ros/jazzy/setup.bash
@@ -133,7 +155,7 @@ colcon build --packages-select passive_stereo_capture \
 source install/setup.bash
 ```
 
-> On the Jetson, CUDA architectures `87` and `72` are automatically selected. On x86, `75 80 86 87` are targeted.
+> CUDA architecture defaults are `87` for Orin/aarch64 and `89` for this RTX 4070/x86 host. Override `CMAKE_CUDA_ARCHITECTURES` for other GPUs.
 
 Apply the tracking-image patch once to the ORB-SLAM3 directory selected by
 `ORB_SLAM3_ROOT`. It adds an accessor to the existing frame drawer. Its definition
@@ -159,7 +181,7 @@ full patch on top of the older version.
 
 ## Camera calibration
 
-The node currently requires an OpenCV `FileStorage` YAML calibration file even for timing tests. Use the template as a starting point:
+Depth and legacy processing require an OpenCV `FileStorage` YAML calibration file. Raw service/preview without depth does not. Use the template as a starting point:
 
 ```
 config/stereo_calibration_template.yaml
@@ -230,7 +252,7 @@ All parameters live in [`config/passive_stereo.yaml`](config/passive_stereo.yaml
 
 | Parameter | Default | Description |
 |---|---|---|
-| `clahe_clip_limit` | `2.0` | CLAHE clip limit (Lab L-channel, full-res, for Retinify/Preview) |
+| `clahe_clip_limit` | `2.0` | CLAHE clip limit (Lab L-channel at each branch output resolution) |
 | `clahe_tile_size` | `8` | CLAHE tile grid size |
 
 ### SLAM (ORB-SLAM3)
@@ -335,14 +357,14 @@ The point-cloud component starts processing when a subscriber connects to
 its `points2` output. In RViz2, set the fixed frame to the cloud's
 `header.frame_id` or a frame with a TF connection to it.
 
-### Record raw stereo images and sonar
+### Optional legacy continuous recording (not used for service snapshots)
 
 Add these settings to `passive_stereo_node.ros__parameters` in your capture YAML:
 
 ```yaml
 record_raw_enabled: true
 raw_image_output_dir: /data/recordings
-sonar_pointcloud: /sonar3d/pointcloud
+sonar_pointcloud: /Passive/wlsonar/pointcloud
 record_queue_capacity: 16
 ```
 
@@ -425,7 +447,7 @@ added, and that same bag with a remote GUI connected.
 |---|---|---|
 | `/Passive/slam/reset` | `std_srvs/Trigger` | Reset ORB-SLAM3 map and initial pose offset |
 | `/Passive/slam/toggle_mavlink_vision` | `std_srvs/Trigger` | Flip outgoing MAVLink vision and return the new state |
-| `/Passive/save_raw_images` | `std_srvs/srv/Trigger` | Save the next synchronized stereo pair and return its directory |
+| `/Passive/save_raw_images` | `std_srvs/srv/Trigger` | Save the next stereo pair and latest received sonar cloud, then return their directory |
 
 To save one pair from the running node:
 
@@ -433,53 +455,91 @@ To save one pair from the running node:
 ros2 service call /Passive/save_raw_images std_srvs/srv/Trigger '{}'
 ```
 
-The node waits up to two seconds for a synchronized pair. Each request saves
-full-resolution, unrectified BGR8 images demosaiced from the raw Bayer frames
-before CLAHE and host color correction. PNG compression is set to 0.
+Keep `record_raw_enabled: false` for service-only saving. The node waits up to
+two seconds for one new synchronized pair per call. With `acquisition_mode:
+raw_bayer` and `raw_pixel_format: BayerRG12p`, it saves packed `.bayer12p` files
+and JSON metadata. Otherwise it saves PNG and JSON (legacy PNGs remain
+full-resolution, unrectified, demosaiced BGR8, before CLAHE and host color
+correction). In raw mode, continuous disk recording is disabled even if an old
+YAML sets `record_raw_enabled: true`.
 
 At startup, the node creates a `YYYYMMDD_HHMM` snapshot directory using the
 camera host's local time. If the name already exists, it tries `_1`, `_2`, and
 so on. Set the `raw_image_output_dir` startup parameter to choose the parent
 directory. The default is `data` relative to the node's working directory.
 The first service call saves `left/L000.png` and `right/R000.png`. The next pair
-uses `L001.png` and `R001.png` in the same directory. The response returns the
-absolute path to that directory.
+uses `L001.png` and `R001.png` in the same directory in legacy mode. Raw mode
+uses the pair timestamp for `.bayer12p` (or Bayer8 `.png`) filenames. The response
+returns the absolute path to that directory.
+
+Each request also saves the latest received sonar `PointCloud2` to `sonar/`
+in that same directory as a TXT file named using its header timestamp.
+Set `sonar_pointcloud` in the capture YAML to the sonar publisher's topic
+(for the default `voris_bringup` setup, `/Passive/wlsonar/pointcloud`).
+The service receives sonar independently of `record_raw_enabled`. It uses the
+latest cached cloud, whose acquisition time can differ from the stereo pair.
+If no sonar cloud has arrived, the images are saved and the service returns
+`success: true` with the unavailable sonar topic and image directory in its message.
 
 ---
 
 ## Source layout
 
-```
+```text
 passive_stereo_capture/
-├── config/
-│   ├── passive_stereo.yaml              # All node parameters
-│   ├── stereo_calibration_template.yaml # Calibration format reference
-│   └── stereo_calibration_bfs.yaml      # Fill in your measured values
-├── include/
-│   ├── bounded_queue.hpp        # Thread-safe drop-oldest/newest queue
-│   ├── clahe_processor.hpp      # applyClaheRGB() — Lab L-channel CLAHE
-│   ├── disparity_worker.hpp     # Retinify GPU worker
-│   ├── gpio_trigger.hpp         # libgpiod PWM trigger
-│   ├── passive_stereo_node.hpp  # Top-level ROS 2 node
-│   ├── preview_worker.hpp       # JPEG preview streamer
-│   ├── slam_worker.hpp          # ORB-SLAM3 tracking worker
-│   ├── spinnaker_grabber.hpp    # Spinnaker camera pair + sync
-│   ├── stereo_frame.hpp         # Shared stereo frame struct
-│   └── stereo_rectifier.hpp     # Stereo rectification maps
-├── launch/
-│   └── passive_stereo_capture.launch.py
-└── src/
-    ├── disparity_worker.cpp
-    ├── gpio_trigger.cpp
-    ├── main.cpp
-    ├── passive_stereo_node.cpp
-    ├── preview_worker.cpp
-    ├── slam_worker.cpp
-    ├── spinnaker_grabber.cpp
-    └── stereo_rectifier.cpp
+├── include/passive_stereo_capture/  # Headers (.hpp), grouped by responsibility
+│   ├── pipeline/                   # ROS node and pipeline orchestration
+│   ├── capture/                    # Camera acquisition, pairing, triggers
+│   ├── processing/                 # Bayer, color, optional Lab CLAHE, calibration, CUDA
+│   ├── workers/                    # SLAM, disparity, JPEG preview
+│   ├── recording/                  # RAW snapshots, recording, output files
+│   ├── mavlink/                    # Vision messages, EKF, transport
+│   └── common/                     # Frames, queues, rate limits, metrics
+├── src/                            # Implementations (.cpp/.cu), same module layout
+│   ├── main.cpp                    # Executable entry point
+│   ├── pipeline/
+│   │   ├── passive_stereo_node.cpp  # Lifecycle, dispatch, services, status
+│   │   ├── pipeline_parameters.cpp # Parameter names and defaults
+│   │   ├── pipeline_setup.cpp      # Ordered startup: workers → cameras → triggers
+│   │   └── pipeline_processing.cpp # RAW publication, CPU/CUDA processing, dispatch
+│   ├── capture/
+│   ├── processing/
+│   ├── workers/
+│   ├── recording/
+│   └── mavlink/
+├── config/                         # Capture parameters and calibration files
+├── launch/                         # Shared launch implementation and GigE entry point
+└── validation/                     # Existing regression programs
 ```
 
+For example, `include/passive_stereo_capture/workers/slam_worker.hpp` declares
+what the SLAM worker exposes, while `src/workers/slam_worker.cpp` implements it.
+All headers live under `include/`; template and small inline utilities remain
+header-only. Includes use the package and module path, such as
+`#include "passive_stereo_capture/workers/slam_worker.hpp"`.
+
 ---
+
+`src/pipeline/pipeline_setup.cpp::init()` is the entry point for reading the pipeline startup order.
+The `legacy` path sends Bayer8 directly to SLAM; `raw_bayer` sends processed
+frames to SLAM after CPU/CUDA conversion. Preview and disparity keep their
+own queues, subscriber checks, and rate limits. Snapshots preserve sensor bytes.
+
+CLAHE remains optional (`enable_clahe: false` by default). CPU RGB workers
+and CUDA color enhancement apply it to the L channel in Lab; SLAM retains
+its existing grayscale CLAHE stage. Both RGB/BGR Lab helpers remain available.
+
+Both launch entry points share `passive_stereo_capture.launch.py`.
+The GigE entry point keeps acquisition mode, RAW format, and color backend
+from the YAML, as before.
+An empty `calibration_file` keeps the value in `params_file`; an explicit
+launch argument overrides it. The default parameter file is resolved from
+the installed package rather than a machine-specific directory.
+
+Run the existing regressions after building with `BUILD_TESTING=ON`:
+`ctest --test-dir <build-directory> --output-on-failure`.
+The GPU regression reports skipped when no CUDA device is accessible.
+
 
 ## Troubleshooting
 
@@ -537,53 +597,13 @@ Expected — `HAVE_GPIOD` is not defined and GPIO trigger is compiled as a no-op
 
 See [LICENSE](LICENSE).
 
-### Conventional CPU disparity
+### Retinify-only disparity
 
-Set `disparity_backend: "stereosgbm"` (OpenCV SGBM 3-way) or
-`disparity_backend: "stereobm"`, or `disparity_backend: "stereobinary"`
-(OpenCV contrib StereoBinarySGBM) in your parameter YAML. The default remains
-`"retinify"`. All CPU backends publish through the existing disparity JPEG and
-optionally enabled XYZRGB point-cloud topics, using the same publication rates, crop, sampling,
-distance limit, and optional local smoothness confidence filter.
-
-CPU matching rectifies the RGB pair using the stereo calibration, resizes to
-`depth_width` / `depth_height` when configured, and matches grayscale images.
-The calibration Q matrix is adjusted for the resized pixel coordinates and
-disparities before reconstruction in metres. Invalid or nonpositive disparities
-are excluded from the cloud and shown black in the JPEG.
-
-| Parameter | Default | Meaning |
-|---|---:|---|
-| `stereo_min_disparity` | 0 | Minimum searched disparity in output-image pixels (nonnegative) |
-| `stereo_num_disparities` | 128 | Search span; positive multiple of 16 |
-| `stereo_block_size` | 9 | Odd block size; BM requires 5–255, SGBM 1–255 |
-| `stereo_uniqueness_ratio` | 10 | Match uniqueness margin (%) |
-| `stereo_speckle_window_size` | 100 | Remove small disparity regions; 0 disables |
-| `stereo_speckle_range` | 2 | Speckle disparity tolerance in pixels |
-| `stereo_disp12_max_diff` | 1 | Left/right consistency tolerance; nonpositive disables |
-| `stereo_pre_filter_cap` | 31 | Prefilter clipping (1–63) |
-| `stereo_texture_threshold` | 10 | BM texture rejection threshold |
-
-SGBM uses grayscale smoothness penalties P1=8×block_size² and
-P2=32×block_size². See the [OpenCV StereoSGBM documentation](https://docs.opencv.org/4.x/d2/d85/classcv_1_1StereoSGBM.html)
-and [StereoBM documentation](https://docs.opencv.org/4.x/d9/dba/classcv_1_1StereoBM.html).
-For an initial CPU configuration, try `depth_width: 800`, `depth_height: 600`,
-and tune the disparity search at that resolution. The search plus block size
-must fit within the image width. Calibration must describe a horizontal stereo
-rig, with translation expressed in metres. CPU backend selection avoids Retinify
-execution and pinned-memory allocation; the package still requires its existing
-Retinify/CUDA build dependencies.
-
-With `BUILD_TESTING=ON`, `conventional_stereo_test` checks all three matchers against
-synthetic stereo pairs with a known shift, invalid matches, parameter validation,
-and metric reconstruction after resizing.
-
-`stereobinary` uses binary descriptors with SGBM aggregation, with P1=100 and
-P2=1000. Constant left-image patches (local grayscale variance below 1) are
-masked to reject arbitrary matches. It shares the `stereo_*` matching parameters; `stereo_texture_threshold`
-is BM-only. The OpenCV contrib `stereo` module is required at build time.
-See [OpenCV StereoBinarySGBM](https://docs.opencv.org/4.10.0/d1/d9f/classcv_1_1stereo_1_1StereoBinarySGBM.html).
-
+`disparity_backend` accepts only `retinify`. BM, SGBM, Binary Stereo, CUDA SGM,
+their `stereo_*` tuning parameters and CPU rectification/reprojection switches
+have been removed. Retinify owns GPU rectification using unrectified RGB images
+and the original K/D/R/T calibration. CPU preprocessing remains an explicit
+compatibility option; it does not select a different stereo matcher.
 
 ## Standalone stereo camera GUI
 
@@ -698,10 +718,8 @@ on `/Passive/disparity/image/compressed`. No raw disparity topic is published.
 Enable `disp_publish_cloud` explicitly to restore the dense point cloud.
 Cloud-only XYZ, point packing, and rectified color buffers are omitted when disabled.
 
-OpenCV BM/SGBM/Binary matching always receives CPU-rectified images. Retinify
-receives raw images plus K/D/R/T and performs its own rectification by default.
-Set `disparity_rectify_on_cpu: true` to rectify before Retinify; that path supplies
-rectified P intrinsics, zero distortion, identity rotation, and rectified baseline.
+Retinify receives unrectified RGB8 inputs plus K/D/R/T and performs rectification
+on its GPU stream. There is no CPU pre-rectification mode.
 Resized principal points use `(c + 0.5) * scale - 0.5`, matching pixel-center
 coordinates; scale=1 leaves calibration unchanged. This applies to image resizing,
 not an arbitrary calibration offset or a replacement for sensor binning calibration.
@@ -723,9 +741,7 @@ python3 tools/make_slam_settings.py --calibration config/stereo_calibration_bfs.
 
 Use `slam_scale_factor: 1.0` with this output. ORB-SLAM3 PinHole rectifies internally.
 Its `Stereo.T_c1_c2` is the inverse of OpenCV calibration R/T. The generator sets
-this direction and retains translation in metres. OpenCV contrib `stereo` is now
-optional at build time; without it `stereobinary` reports an explicit error, while
-BM/SGBM and Retinify remain available. Build against the same OpenCV version as
+this direction and retains translation in metres. OpenCV contrib stereo is no longer required. Build against the same OpenCV version as
 ORB-SLAM3 to avoid loading conflicting versions in one process.
 
 
@@ -751,34 +767,15 @@ installation is selected with `-DOpenCV_DIR=/usr/local/lib/cmake/opencv4`; an ol
 CUDA-enabled OpenCV does not automatically accelerate the existing CPU OpenCV
 calls. Retinify uses its GPU backend independently.
 
-### Optional OpenCV CUDA processing (OpenCV 4.10)
+### Native CUDA preprocessing
 
-Build against CUDA-enabled OpenCV with `cudaimgproc`, `cudastereo` and
-`cudaarithm`. Select `disparity_backend: cuda_sgm` and
-`stereo_num_disparities: 256` for the current close-range calibration. CUDA SGM
-accepts only 64, 128 or 256 search disparities. It uses Census costs and differs
-from CPU SGBM; `stereo_cuda_p1` and `stereo_cuda_p2` tune its penalties. CPU block
-size, speckle and left/right filter settings do not configure this CUDA matcher.
-Rectification remains required and is performed before conventional matching.
-
-`color_conversion_backend: cuda` moves Bayer-to-RGB conversion to CUDA; the
-CUDA matcher also converts RGB to gray on-device. CPU SLAM preprocessing,
-rectification, CLAHE, the JET display color map, JPEG encoding and ROS message
-packing remain on CPU. CUDA Bayer channel order is checked against CPU RGB.
-Buffers and CUDA streams are reused, but uploads/downloads still incur cost.
-
-With `disp_publish_cloud: true`, CUDA SGM retains pixel disparity on-device for
-CUDA XYZ reprojection. CPU matchers can opt into the same reprojection through
-`opencv_reproject_on_gpu: true`. SGM fixed-point disparities are divided by 16
-before reprojection. Invalid matches stay invalid, and Q accounts for image
-resizing. XYZ download and point cloud packing still run on CPU. With cloud
-publication disabled, or no cloud subscriber, XYZ generation is skipped.
-For the requested colored JPEG output, leave `disp_publish_cloud: false`.
-
-`tools/check_opencv_cuda.cpp` checks a known 12-pixel stereo shift, CPU/GPU XYZ
-agreement and Bayer RGB channel order. It is a synthetic kernel benchmark,
-not an accuracy or tracking validation on a moving rig. GPU matching can free
-CPU time for tracking but also shares GPU and memory bandwidth with other work.
+See [GPU processing and Retinify device input](docs/gpu_pipeline.md).
+`color_conversion_backend: cuda` is now the default. It uses native CUDA kernels,
+not OpenCV CUDA modules: the system's CPU OpenCV installation can remain in place.
+Packed Bayer, demosaic, per-camera CCM, RGB resizing and optional Lab L CLAHE
+run on the GPU. Preview downloads only its resized RGB outputs for CPU JPEG;
+Retinify receives device pointers without downloading/re-uploading input images.
+The installed Retinify must include the companion device-input API patch.
 
 ### Integrated hardware PWM trigger on Jetson pin 33
 
@@ -913,7 +910,48 @@ output RGB = CCM × input RGB. Because acquisition uses raw BayerRG8, this matri
 runs on the host after CPU/CUDA demosaicing and before preview/depth processing.
 Camera color transformation is disabled while host correction is enabled.
 SLAM continues to receive raw Bayer frames. `gain` remains acquisition gain in dB.
-Set `color_correction_enabled: false` to bypass host correction.
+Set `color_correction_enabled: false` to bypass host correction when no color profiles are configured.
+
+Per-camera exported Spinnaker calibration YAMLs can be loaded with
+`color_profile_left` and `color_profile_right` (absolute file paths). Both files
+are required, together with `acquisition_mode: raw_bayer`. Providing profiles
+enables host color correction and overrides `color_ccm_left/right`. Clear both
+paths to return to the explicit CCM/enable parameters.
+
+For the profiles in `config/color`, add these parameters to your ROS parameter
+file (inside `passive_stereo_node.ros__parameters`):
+
+```yaml
+acquisition_mode: raw_bayer
+raw_pixel_format: BayerRG12p
+color_conversion_backend: cuda
+cam_left_serial: '23267854'
+cam_right_serial: '23267852'
+color_profile_left: /home/daniel/Pictures/data/20261209_1415/color_left_23267854_spinnaker.yaml
+color_profile_right: /home/daniel/Pictures/data/20261209_1415/color_right_23267852_spinnaker.yaml
+```
+
+The example serial order is intentional: each profile must match the configured
+side and connected serial. Check that the stereo geometry calibration uses that
+same left/right order. When launching, also set `acquisition_mode:=raw_bayer`
+because the launch argument overrides the parameter file.
+
+Processing uses linear RGB, then the profile white balance, then its CCM:
+`effective_CCM = CCM * diag(R_gain, G_gain, B_gain)`. CUDA fuses this into the
+demosaic kernel before RGB8 quantization. The CPU fallback uses the same effective
+matrix. `color_output_transfer: auto` (default) also encodes corrected linear RGB
+to sRGB when profiles are configured, before RGB8 quantization and CLAHE. This
+matches the calibration application's display path and JPEG viewers. Use `srgb`
+to request that encoding explicitly, or `linear` to retain linear RGB8. Without
+profiles, `auto` retains the previous linear output. This host output transfer
+does not enable gamma/LUT in the camera. The capture buffers and Bayer snapshots
+remain unchanged. The profile's
+ISP/BGR8 requests are calibration data and are **not** sent to the cameras;
+verified ISP bypass and camera readbacks remain active. Chart exposure scaling
+and textual instructions in the exported file are not applied. Profile path,
+CCM and derived white balance gains are included in each image's metadata,
+separately from effective camera white balance readbacks. Nonzero offsets,
+nonlinear processing requests and inconsistent duplicate coefficients are rejected.
 
 Auto white balance is disabled in the supplied configuration to keep colors
 stable. Reproduce the illumination, exposure, gain, and white balance ratios used

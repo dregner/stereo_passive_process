@@ -3,9 +3,8 @@ project(passive_stereo_capture CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules)
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  add_compile_options(-Wall -Wextra -O3)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra> -O3)
 endif()
 
 # ---- ROS 2 packages -------------------------------------------------------
@@ -20,6 +19,7 @@ if(NOT MAVLINK_INCLUDE_DIR)
   message(FATAL_ERROR "MAVLink C headers missing: set MAVLINK_INCLUDE_DIR to c_library_v2")
 endif()
 find_package(Threads REQUIRED)
+find_package(yaml-cpp REQUIRED)
 find_package(sensor_msgs    REQUIRED)
 find_package(geometry_msgs  REQUIRED)
 find_package(nav_msgs       REQUIRED)
@@ -30,34 +30,33 @@ find_package(tf2_ros        REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 
 # ---- OpenCV ---------------------------------------------------------------
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d
-  OPTIONAL_COMPONENTS stereo cudaimgproc cudastereo cudaarithm)
-if(OpenCV_cudaimgproc_FOUND AND OpenCV_cudastereo_FOUND AND OpenCV_cudaarithm_FOUND)
-  add_compile_definitions(PASSIVE_HAVE_OPENCV_CUDA=1)
-  message(STATUS "OpenCV CUDA color conversion, StereoSGM and reprojection enabled")
-endif()
-if(NOT OpenCV_stereo_FOUND)
-  add_compile_definitions(PASSIVE_DISABLE_BINARY_STEREO=1)
-  message(STATUS "OpenCV contrib stereo unavailable: BM/SGBM and Retinify remain enabled")
-endif()
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs calib3d)
 
-# ---- CUDA -----------------------------------------------------------------
-include(CheckLanguage)
-check_language(CUDA)
-if(CMAKE_CUDA_COMPILER)
-  enable_language(CUDA)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-      set(CMAKE_CUDA_ARCHITECTURES 87 72)
-    else()
-      set(CMAKE_CUDA_ARCHITECTURES 75 80 86 87)
-    endif()
+# Native CUDA preprocessing does not require CUDA-enabled OpenCV.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+    set(CMAKE_CUDA_ARCHITECTURES 87)
+  else()
+    set(CMAKE_CUDA_ARCHITECTURES 89)
   endif()
-  message(STATUS "CUDA enabled, archs: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
+enable_language(CUDA)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+find_package(CUDAToolkit REQUIRED)
 
 # ---- Retinify (GPU stereo depth) ------------------------------------------
 find_package(retinify REQUIRED)
+include(CheckCXXSourceCompiles)
+unset(RETINIFY_HAS_DEVICE_INPUT CACHE)
+set(CMAKE_REQUIRED_LIBRARIES retinify::retinify)
+check_cxx_source_compiles("#include <retinify/retinify.hpp>
+int main() { retinify::Pipeline p; auto s=p.ExecuteDevice(nullptr,0,nullptr,0,nullptr); auto done=p.Synchronize(); return s.IsOK() && done.IsOK(); }"
+  RETINIFY_HAS_DEVICE_INPUT)
+unset(CMAKE_REQUIRED_LIBRARIES)
+if(NOT RETINIFY_HAS_DEVICE_INPUT)
+  message(FATAL_ERROR "Retinify lacks ExecuteDevice/Synchronize. Build the device-input Retinify source and set retinify_DIR to that installation.")
+endif()
 
 # ---- Spinnaker SDK --------------------------------------------------------
 if(NOT DEFINED SPINNAKER_ROOT)
@@ -128,25 +127,38 @@ endif()
 
 # ---- Sources --------------------------------------------------------------
 set(SOURCES
-  src/stereo_calib.cpp
-  src/gpio_trigger.cpp
-  src/pwm_trigger.cpp
-  src/spinnaker_grabber.cpp
-  src/slam_worker.cpp
-  src/mavlink_worker.cpp
-  src/mavlink_ekf.cpp
-  src/mavlink_transport.cpp
-  src/disparity_worker.cpp
-  src/preview_worker.cpp
-  src/raw_snapshot.cpp
-  src/raw_sensor_recorder.cpp
-  src/raw_sensor_files.cpp
-  src/passive_stereo_node.cpp
+  # Pipeline
+  src/pipeline/passive_stereo_node.cpp
+  src/pipeline/pipeline_parameters.cpp
+  src/pipeline/pipeline_processing.cpp
+  src/pipeline/pipeline_setup.cpp
+  # Capture
+  src/capture/gpio_trigger.cpp
+  src/capture/pwm_trigger.cpp
+  src/capture/spinnaker_grabber.cpp
+  # Processing
+  src/processing/camera_color_profile.cpp
+  src/processing/gpu_image_processor.cu
+  src/processing/stereo_calib.cpp
+  # Workers
+  src/workers/disparity_worker.cpp
+  src/workers/preview_worker.cpp
+  src/workers/slam_worker.cpp
+  # Recording
+  src/recording/raw_sensor_files.cpp
+  src/recording/raw_sensor_recorder.cpp
+  src/recording/raw_snapshot.cpp
+  # Mavlink
+  src/mavlink/mavlink_ekf.cpp
+  src/mavlink/mavlink_transport.cpp
+  src/mavlink/mavlink_worker.cpp
 )
-
 add_library(passive_stereo_component SHARED ${SOURCES})
 target_include_directories(passive_stereo_component SYSTEM PUBLIC ${MAVLINK_INCLUDE_DIR})
 target_link_libraries(passive_stereo_component Threads::Threads)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(passive_stereo_component PRIVATE -Wl,-z,now)
+endif()
 
 target_include_directories(passive_stereo_component
   PUBLIC
@@ -175,12 +187,12 @@ ament_target_dependencies(passive_stereo_component
   tf2_geometry_msgs
 )
 
-find_package(CUDAToolkit REQUIRED)
 
 target_link_libraries(passive_stereo_component
   Spinnaker::Spinnaker
+  yaml-cpp
   ORB_SLAM3::ORB_SLAM3
-  retinify
+  retinify::retinify
   CUDA::cudart
   ${GPIOD_LIBRARIES}
   ${OpenCV_LIBS}
@@ -195,6 +207,7 @@ target_link_libraries(passive_stereo_component
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 set(RPATH_DIRS
+  "$<TARGET_FILE_DIR:retinify::retinify>"
   "${ORB_SLAM3_ROOT}/lib"
   "${ORB_SLAM3_ROOT}/Thirdparty/DBoW2/lib"
   "${ORB_SLAM3_ROOT}/Thirdparty/g2o/lib"
