@@ -78,9 +78,18 @@ __global__ void demosaic(const unsigned char *raw,size_t pitch,int w,int h,int f
         out[2] = byte(255.f*color.z);
     }
     if (gray.data) {
-        const auto color = encodeRgb(gray.use_profile ? calibrated : corrected, gray.srgb);
-        gray.data[size_t(y) * gray.pitch + x] =
-            byte(255.f*(.299f*color.x + .587f*color.y + .114f*color.z));
+        auto color = encodeRgb(gray.use_profile ? calibrated : corrected, gray.srgb);
+        if (fmt == 0) {
+            // The CPU BayerRG8 path rounds the interpolated RGB to bytes before
+            // CCM, then rounds sRGB/RGB again before converting to grayscale.
+            constexpr float rounding = .50001f;
+            const auto rgb8 = applyMatrix(ccm, floorf(255.f*r + rounding) / 255.f,
+                floorf(255.f*g + rounding) / 255.f, floorf(255.f*b + rounding) / 255.f);
+            const auto encoded = encodeRgb(rgb8, gray.srgb);
+            color = make_float3(byte(255.f*encoded.x) / 255.f, byte(255.f*encoded.y) / 255.f,
+                                byte(255.f*encoded.z) / 255.f);
+        }
+        gray.data[size_t(y) * gray.pitch + x] = byte(255.f*(.299f*color.x + .587f*color.y + .114f*color.z));
     }
 }
 __global__ void resizeRgb(const unsigned char *src,size_t src_pitch,int sw,int sh,

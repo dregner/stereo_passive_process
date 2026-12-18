@@ -5,6 +5,7 @@
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <cmath>
 #include <fstream>
 #include <mutex>
 #include <tf2/LinearMath/Quaternion.h>
@@ -35,6 +36,14 @@ SlamWorker::SlamWorker(
   pub_tracked_image_(std::move(pub_tracked_image)),
   cfg_(cfg)
 {
+    if (!std::isfinite(cfg_.scale_factor) || cfg_.scale_factor <= 0.0)
+        throw std::invalid_argument("slam_scale_factor must be finite and positive");
+    const cv::FileStorage settings(cfg_.settings_file, cv::FileStorage::READ);
+    if (!settings.isOpened())
+        throw std::invalid_argument("Cannot open ORB-SLAM3 settings: " + cfg_.settings_file);
+    calibrated_input_size_ = cv::Size(
+        static_cast<int>(settings["Camera.width"]), static_cast<int>(settings["Camera.height"]));
+
     tf_buffer_      = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
     tf_listener_    = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
     tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(node_);
@@ -67,6 +76,8 @@ void SlamWorker::start()
     pub_cloud_.start();
     pub_path_.start();
     running_.store(true);
+    if (pub_tracked_image_)
+        tracked_image_thread_ = std::thread(&SlamWorker::publishTrackedImages, this);
     thread_ = std::thread(&SlamWorker::run, this);
 }
 
@@ -74,7 +85,9 @@ void SlamWorker::stop()
 {
     running_.store(false);
     queue_.shutdown();
+    tracked_images_.shutdown();
     if (thread_.joinable()) thread_.join();
+    if (tracked_image_thread_.joinable()) tracked_image_thread_.join();
     pub_cloud_.stop();
     pub_path_.stop();
 }
@@ -118,7 +131,7 @@ tf2::Transform SlamWorker::sophusToTf(const Sophus::SE3f & pose)
     return tf2::Transform(Rm, tv);
 }
 
-void SlamWorker::publishPose(
+const char * SlamWorker::publishPose(
     const Sophus::SE3f & se3, const rclcpp::Time & stamp, int state)
 {
     tf2::Transform T_map_cam = sophusToTf(se3.inverse());
@@ -150,7 +163,9 @@ void SlamWorker::publishPose(
 
     tf2::Transform T_output = T_vision;
     if (cfg_.ekf_pose_at) {
-        if (!tf_cached_ || !map_origin_ || usec <= 0) return;
+        if (!tf_cached_) return "waiting_tf";
+        if (!map_origin_) return "waiting_map";
+        if (usec <= 0) return "invalid_stamp";
         auto alignment = map_alignments_.find(*map_origin_);
         if (alignment == map_alignments_.end()) {
             const auto pose = cfg_.ekf_pose_at(static_cast<uint64_t>(usec));
@@ -158,7 +173,7 @@ void SlamWorker::publishPose(
                 RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
                     "SlamWorker: map origin %lu awaiting synchronized, healthy MAVLink EKF pose",
                     *map_origin_);
-                return;
+                return "waiting_ekf";
             }
             const Eigen::Quaterniond q(pose->linear());
             const auto p = pose->translation();
@@ -225,6 +240,7 @@ void SlamWorker::publishPose(
             pub_path_.push(std::make_unique<nav_msgs::msg::Path>(path_msg_));
         }
     }
+    return "published";
 }
 
 void SlamWorker::publishCloud(const rclcpp::Time & stamp, ORB_SLAM3::Map * map)
@@ -280,7 +296,7 @@ void SlamWorker::publishCloud(const rclcpp::Time & stamp, ORB_SLAM3::Map * map)
     pub_cloud_.push(std::move(cloud));
 }
 
-void SlamWorker::publishTrackedImage(const rclcpp::Time & stamp)
+void SlamWorker::queueTrackedImage(const rclcpp::Time & stamp)
 {
     if (!pub_tracked_image_ || pub_tracked_image_->get_subscription_count() == 0) return;
     if (!tracked_image_limiter_.ready(stamp.seconds(), cfg_.tracked_image_hz)) return;
@@ -288,18 +304,32 @@ void SlamWorker::publishTrackedImage(const rclcpp::Time & stamp)
     // ORB's drawer uses the actual tracking image (including internal rectification
     // and resizing) and excludes outliers. Raw input pixels can be misaligned.
     try {
-        const cv::Mat image = slam_->GetTrackingImage();
-        if (image.empty()) return;
-        sensor_msgs::msg::CompressedImage msg;
-        msg.header.stamp = stamp;
-        msg.header.frame_id = cfg_.child_frame_id;
-        msg.format = "bgr8; jpeg compressed bgr8";
-        if (cv::imencode(".jpg", image, msg.data, {cv::IMWRITE_JPEG_QUALITY, 80})) {
-            pub_tracked_image_->publish(std::move(msg));
-        }
+        auto image = slam_->GetTrackingImage();
+        if (!image.empty()) tracked_images_.push({std::move(image), stamp});
     } catch (const cv::Exception & ex) {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-            "SLAM tracked image encoding failed: %s", ex.what());
+            "SLAM tracked image rendering failed: %s", ex.what());
+    }
+}
+
+void SlamWorker::publishTrackedImages()
+{
+    rclcpp::Clock clock(RCL_STEADY_TIME);
+    while (running_.load()) {
+        TrackedImage frame;
+        if (!tracked_images_.pop(frame) || !running_.load()) continue;
+        if (pub_tracked_image_->get_subscription_count() == 0) continue;
+        try {
+            sensor_msgs::msg::CompressedImage msg;
+            msg.header.stamp = frame.stamp;
+            msg.header.frame_id = cfg_.child_frame_id;
+            msg.format = "bgr8; jpeg compressed bgr8";
+            if (cv::imencode(".jpg", frame.image, msg.data, {cv::IMWRITE_JPEG_QUALITY, 80}))
+                pub_tracked_image_->publish(std::move(msg));
+        } catch (const std::exception & ex) {
+            RCLCPP_WARN_THROTTLE(node_->get_logger(), clock, 5000,
+                "SLAM tracked image publication failed: %s", ex.what());
+        }
     }
 }
 
@@ -314,9 +344,11 @@ void SlamWorker::run()
     if (!cfg_.trace_path.empty()) {
         trace.open(cfg_.trace_path);
         if (!trace) RCLCPP_WARN(node_->get_logger(), "Cannot open SLAM trace file");
-        else trace << "frame_id,stamp_ns,frame_gap,queue_ms,track_ms,total_ms,state,prepare_ms,publish_ms,release_ms\n";
+        else trace << "frame_id,stamp_ns,frame_gap,queue_ms,track_ms,total_ms,state,prepare_ms,"
+                      "publish_ms,release_ms,camera_dt_ms,slam_queue_drops,pose_status\n";
     }
     uint64_t previous_frame_id = 0;
+    double previous_timestamp_sec = 0.0;
     bool have_previous_frame = false;
     std::unique_ptr<Spinnaker::ImageProcessor> bayer_processor;
     const auto cpuGray = [&](const cv::Mat & raw, const FrameMetadata & metadata,
@@ -397,12 +429,22 @@ void SlamWorker::run()
                 left_small = left_gray;
                 right_small = right_gray;
             }
+            if (calibrated_input_size_.width > 0 && calibrated_input_size_.height > 0 &&
+                left_small.size() != calibrated_input_size_) {
+                throw std::invalid_argument(
+                    "SLAM input is " + std::to_string(left_small.cols) + "x" +
+                    std::to_string(left_small.rows) + " after scaling, but the ORB settings expect " +
+                    std::to_string(calibrated_input_size_.width) + "x" +
+                    std::to_string(calibrated_input_size_.height) +
+                    "; check slam_scale_factor and slam_settings_file");
+            }
             if (cfg_.clahe_enabled) {
                 clahe_gray_->apply(left_small, left_small);
                 clahe_gray_->apply(right_small, right_small);
             }
         } catch (const std::exception &e) {
             ++input_errors_;
+            pose_status_.store("input_error");
             RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
                 "SLAM input preparation failed for pair %lu: %s", frame->frame_id, e.what());
             continue;
@@ -414,9 +456,10 @@ void SlamWorker::run()
         int state = slam_->GetTrackingState();
         last_tracking_state_.store(state);
         processed_frames_++;
-        publishTrackedImage(frame->stamp);
+        queueTrackedImage(frame->stamp);
 
-        bool tracking = state == 2 || state == 5;
+        const bool visual_tracking = state == 2 || state == 5;
+        bool tracking = visual_tracking;
         ORB_SLAM3::Map * map = nullptr;
         if (tracking && cfg_.ekf_pose_at) {
             for (auto * point : slam_->GetTrackedMapPoints()) {
@@ -448,9 +491,9 @@ void SlamWorker::run()
         }
         if (!tracking && vision_tracking_) ++vision_epoch_;
         vision_tracking_ = tracking;
-        if (tracking) {
-            publishPose(se3, frame->stamp, state);
-        }
+        const char * pose_status = visual_tracking ? "waiting_map" : "no_tracking";
+        if (tracking) pose_status = publishPose(se3, frame->stamp, state);
+        pose_status_.store(pose_status);
 
         // Throttle map cloud publishing & check subscriptions
         bool pub_cloud_now = false;
@@ -470,6 +513,7 @@ void SlamWorker::run()
         const auto received_at = frame->received_at;
         const auto frame_id = frame->frame_id;
         const auto stamp_ns = frame->stamp.nanoseconds();
+        const auto timestamp_sec = frame->timestamp_sec;
         const auto publishing_finish = std::chrono::steady_clock::now();
         frame.reset(); // Include storage reclamation in frame latency metrics.
         const auto finish = std::chrono::steady_clock::now();
@@ -486,9 +530,12 @@ void SlamWorker::run()
                   << ms(processing_start, finish) << ',' << state << ','
                   << ms(processing_start, tracking_start) << ','
                   << ms(tracking_finish, publishing_finish) << ','
-                  << ms(publishing_finish, finish) << '\n';
+                  << ms(publishing_finish, finish) << ','
+                  << (have_previous_frame ? (timestamp_sec - previous_timestamp_sec) * 1000.0 : 0.0)
+                  << ',' << queue_.dropped() << ',' << pose_status << '\n';
         }
         previous_frame_id = frame_id;
+        previous_timestamp_sec = timestamp_sec;
         have_previous_frame = true;
     }
 }

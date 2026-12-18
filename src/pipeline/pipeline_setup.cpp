@@ -207,7 +207,7 @@ void PassiveStereoNode::startSlam()
         slam_cfg.clahe_clip = clahe_config_.clip;
         slam_cfg.clahe_tiles = clahe_config_.tiles;
         slam_cfg.clahe_enabled = get_parameter("slam_enable_clahe").as_bool();
-        slam_gpu_input_ = raw_bayer_mode_ && get_parameter("color_conversion_backend").as_string() == "cuda";
+        slam_gpu_input_ = get_parameter("color_conversion_backend").as_string() == "cuda";
         const bool shadow_profile = !shadow_cameras_[0].serial.empty();
         slam_cfg.color_correction = shadow_profile || color_correction_enabled_;
         slam_cfg.output_srgb = slam_output_srgb_;
@@ -411,9 +411,6 @@ void PassiveStereoNode::startTriggers()
 
 void PassiveStereoNode::initSnapshots()
 {
-    raw_snapshot_writer_ =
-        std::make_unique<RawSnapshotWriter>(get_parameter("raw_image_output_dir").as_string());
-    RCLCPP_INFO(get_logger(), "Raw snapshots will be saved to %s", raw_snapshot_writer_->directory().c_str());
     const auto sonar_topic = get_parameter("sonar_pointcloud").as_string();
     snapshot_sonar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         sonar_topic, rclcpp::SensorDataQoS(), [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {

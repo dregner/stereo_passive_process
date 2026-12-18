@@ -55,7 +55,7 @@ void PwmTrigger::start()
         // throw std::cout << "PWM channel already exported: " + channel_path_ +
         //                          "; stop its owner and unexport it first" << std::endl;
         std::cout << "PWM channel already exported " + channel_path_ +"\n Unexport to start again" << std::endl;
-        write(chip_ + "/unexport", std::to_string(channel_));
+        // write(chip_ + "/unexport", std::to_string(channel_));
     write(chip_ + "/export", std::to_string(channel_));
     owned_ = true;
     try {

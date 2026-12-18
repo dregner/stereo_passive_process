@@ -96,14 +96,17 @@ public:
     uint64_t droppedFrames() const { return queue_.dropped(); }
     uint64_t droppedClouds() const { return pub_cloud_.dropped(); }
     uint64_t droppedPaths() const { return pub_path_.dropped(); }
+    uint64_t droppedTrackedImages() const { return tracked_images_.dropped(); }
+    const char * poseStatus() const { return pose_status_.load(); }
     double processingMs() const { return metrics_.process_ms.load(); }
     double receiptAgeMs() const { return metrics_.receipt_age_ms.load(); }
 
 private:
     void run();
-    void publishPose(const Sophus::SE3f & se3, const rclcpp::Time & stamp, int tracking_state);
+    const char * publishPose(const Sophus::SE3f & se3, const rclcpp::Time & stamp, int tracking_state);
     void publishCloud(const rclcpp::Time & stamp, ORB_SLAM3::Map * map);
-    void publishTrackedImage(const rclcpp::Time & stamp);
+    void queueTrackedImage(const rclcpp::Time & stamp);
+    void publishTrackedImages();
     tf2::Transform sophusToTf(const Sophus::SE3f & pose);
     void tryLookupTf();
 
@@ -115,7 +118,14 @@ private:
     QueuedPublisher<nav_msgs::msg::Path> pub_path_;
     ImagePub pub_tracked_image_;
     RateLimiter tracked_image_limiter_;
+    struct TrackedImage {
+        cv::Mat image;
+        rclcpp::Time stamp;
+    };
+    BoundedQueue<TrackedImage> tracked_images_{1};
+    std::thread tracked_image_thread_;
     Config   cfg_;
+    cv::Size calibrated_input_size_;
 
     std::shared_ptr<tf2_ros::Buffer>               tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener>    tf_listener_;
@@ -146,6 +156,7 @@ private:
 
     std::atomic<bool> reset_requested_{false};
     std::atomic<int>  last_tracking_state_{-1};
+    std::atomic<const char *> pose_status_{"starting"};
     std::atomic<uint64_t> processed_frames_{0};
     std::atomic<uint64_t> received_frames_{0};
     std::atomic<uint64_t> input_errors_{0};

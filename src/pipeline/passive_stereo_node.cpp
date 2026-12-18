@@ -82,6 +82,8 @@ void PassiveStereoNode::reportTimerCallback()
            << " (State: " << slam_worker_->lastTrackingState() << ")"
            << " inputs=" << slam_worker_->receivedFrames()
            << " input_errors=" << slam_worker_->inputErrors()
+           << " pose=" << slam_worker_->poseStatus()
+           << " tracked_image_dropped=" << slam_worker_->droppedTrackedImages()
            << " cloud_queue_dropped=" << slam_worker_->droppedClouds()
            << " path_queue_dropped=" << slam_worker_->droppedPaths()
            << " dropped=" << slam_worker_->droppedFrames()
@@ -126,7 +128,7 @@ void PassiveStereoNode::onStereoFrame(
 
     if (raw_recorder_) raw_recorder_->push(frame);
     if (slam_worker_ && !slam_gpu_input_) slam_worker_->push(frame);
-    if (raw_bayer_mode_ || disp_worker_ || prev_worker_)
+    if (raw_bayer_mode_ || slam_gpu_input_ || disp_worker_ || prev_worker_)
         preprocess_queue_.push(std::move(frame));
 }
 
@@ -209,7 +211,12 @@ void PassiveStereoNode::onSaveRawImages(
     }
 
     try {
-        const auto directory = raw_snapshot_writer_->directory();
+        if (!raw_snapshot_writer_) {
+            raw_snapshot_writer_ =
+                std::make_unique<RawSnapshotWriter>(get_parameter("raw_image_output_dir").as_string());
+            RCLCPP_INFO(get_logger(), "Saving raw snapshots to %s", raw_snapshot_writer_->directory().c_str());
+        }
+        const auto & directory = raw_snapshot_writer_->directory();
         if (raw_bayer_mode_ && color_correction_enabled_) {
             StereoFrame snapshot = *frame;
             processSnapshotColor(snapshot);
